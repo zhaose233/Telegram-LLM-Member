@@ -61,7 +61,7 @@ executable tg-log-bot
     main-is:          Main.hs
 
     -- Modules included in this executable, other than Main.
-    -- other-modules:
+    other-modules:    Utils
 
     -- LANGUAGE extensions used by modules in this package.
     -- other-extensions:
@@ -71,9 +71,15 @@ executable tg-log-bot
                     , telegram-bot-simple
                     , telegram-bot-api
                     , text
+                    , sqlite-simple
+                    , time
+                    , aeson
+                    , bytestring
+                    , string-conversions
+                    , config-ini
 
     -- Directories containing source files.
     hs-source-dirs:   app
 
     -- Base language which the package is written in.
-    default-language: Haskell2010
+    -- default-language: Haskell

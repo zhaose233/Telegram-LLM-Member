@@ -1,0 +1,4 @@
+[Bot]
+Token = YOURTOKEN
+Admin = username
+Database = log.db
