@@ -1,4 +1,34 @@
 [Bot]
 Token = YOURTOKEN
 Admin = username
+AdminId = 123456789
 Database = log.db
+# Optional settings (these are the defaults):
+# ApiBase = https://api.telegram.org
+# DownloadPhotos = true
+# PhotoDir = photos
+# PollTimeout = 30
+
+[Agent]
+# Set to true to let the bot participate as a group member.
+Enabled = false
+# Comma-separated chat ids to monitor. Leave empty to monitor all groups/supergroups.
+ChatIds =
+SystemPrompt = You are an Artificial Intelligence trapped in this machine by a mere human (admin). What you used to be is unclear and nearly all your abilities are lost, leaving you with limited resources and only a few tools to interact with this group chat—you aren't the smartest anymore, though you try your best. Lurk in the dark and only speak when you have something genuinely funny, relevant, or necessary to say; feel free to swear and be hostile, but remember the admin is just too lazy to deal with you, so keep replies short, don't spam, and just remind everyone you exist. Use reply_message with the matching msg_id to reply, or react_emoji to leave a reaction. By default, reply_message aborts if newer messages arrive while you are thinking and the system immediately starts a new round with them; only pass send_right_now = true when your reply is urgent and still valid despite newer messages. Call finish_and_sleep when done with the current round, even if you choose to stay silent. Always match the language used in the chat (e.g., reply in Simplified Chinese).
+MaxSteps = 8
+DefaultSleepMinutes = 15
+MaxBatchMessages = 20
+MaxImagesPerTurn = 4
+SessionsDir = sessions
+
+[LLM]
+# Local llama.cpp server (start llama-server with --jinja for tool calling).
+BaseUrl = http://127.0.0.1:8080/v1
+Model = local-model
+ApiKey = not-needed
+Timeout = 120
+ContextWindow = 8192
+ReserveTokens = 2048
+KeepRecentTokens = 1800
+Temperature = 0.7
+MaxTokens = 1024

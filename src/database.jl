@@ -1,0 +1,320 @@
+module Database
+
+using Dates
+using JSON3
+using DBInterface
+using SQLite
+
+using TgLogBot.Utils: jget, as_string, as_int, best_photo
+
+export DatabaseMessage, initialize_db, insert_message, to_database_message,
+       save_note, read_notes, search_history, fetch_messages_after,
+       max_message_id
+
+struct DatabaseMessage
+    msgId::Int64
+    Time::String
+    ChatId::Int64
+    Username::Union{String,Missing}
+    UserId::Union{Int64,Missing}
+    UserFirstName::Union{String,Missing}
+    SenderChatId::Union{Int64,Missing}
+    SenderChatUsername::Union{String,Missing}
+    SenderChatFirstName::Union{String,Missing}
+    ReplyId::Union{Int64,Missing}
+    Quote::Union{String,Missing}
+    ViaBot::Union{String,Missing}
+    content::Union{String,Missing}
+    StickerId::Union{String,Missing}
+    StickerEmoji::Union{String,Missing}
+    Photo::Union{String,Missing}
+    Video::Union{String,Missing}
+    Others::String
+end
+
+const CREATE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    msgId INTEGER NOT NULL,
+    Time DATETIME NOT NULL,
+    ChatId INTEGER NOT NULL,
+    Username TEXT,
+    UserId INTEGER,
+    UserFirstName TEXT,
+    SenderChatId INTEGER,
+    SenderChatUsername TEXT,
+    SenderChatFirstName TEXT,
+    ReplyId INTEGER,
+    ViaBot TEXT,
+    Quote TEXT,
+    content TEXT,
+    StickerId TEXT,
+    StickerEmoji TEXT,
+    Photo TEXT,
+    Video TEXT,
+    Others TEXT NOT NULL
+);
+"""
+
+const CREATE_TABLE_NOTES = """
+    CREATE TABLE IF NOT EXISTS notes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        topic TEXT UNIQUE,
+        content TEXT,
+        updated_at TEXT
+    )
+"""
+
+const INSERT_MESSAGE_SQL = """
+INSERT INTO messages (
+    msgId, Time, ChatId, Username, UserId, UserFirstName,
+    SenderChatId, SenderChatUsername, SenderChatFirstName,
+    ReplyId, Quote, ViaBot, content, StickerId, StickerEmoji,
+    Photo, Video, Others
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+"""
+
+function initialize_db(db)
+    println("Initializing database...")
+    DBInterface.execute(db, CREATE_TABLE_SQL)
+    DBInterface.execute(db, CREATE_TABLE_NOTES)
+    println("Database initialized.")
+end
+
+message_values(m::DatabaseMessage) = (
+    m.msgId,
+    m.Time,
+    m.ChatId,
+    m.Username,
+    m.UserId,
+    m.UserFirstName,
+    m.SenderChatId,
+    m.SenderChatUsername,
+    m.SenderChatFirstName,
+    m.ReplyId,
+    m.Quote,
+    m.ViaBot,
+    m.content,
+    m.StickerId,
+    m.StickerEmoji,
+    m.Photo,
+    m.Video,
+    m.Others,
+)
+
+function insert_message(db, m::DatabaseMessage)
+    DBInterface.execute(db, INSERT_MESSAGE_SQL, message_values(m))
+end
+
+"""
+    to_database_message(msg)
+
+Convert a Telegram `Message` JSON object into a `DatabaseMessage` row.
+"""
+function to_database_message(msg)
+    msgid = Int64(msg[:message_id])
+    chat = msg[:chat]
+    chatid = Int64(chat[:id])
+
+    from = jget(msg, :from)
+    username = as_string(jget(from, :username))
+    user_id = as_int(jget(from, :id))
+    user_first_name = as_string(jget(from, :first_name))
+
+    sender_chat = jget(msg, :sender_chat)
+    sender_id = as_int(jget(sender_chat, :id))
+    sender_username = as_string(jget(sender_chat, :username))
+    sender_first_name = as_string(jget(sender_chat, :first_name))
+
+    reply = jget(msg, :reply_to_message)
+    reply_id = as_int(jget(reply, :message_id))
+
+    quote_obj = jget(msg, :quote)
+    quote_text = as_string(jget(quote_obj, :text))
+
+    via_bot = jget(msg, :via_bot)
+    via_bot_username = as_string(jget(via_bot, :username))
+
+    text = as_string(jget(msg, :text))
+
+    sticker = jget(msg, :sticker)
+    sticker_id = as_string(jget(sticker, :file_id))
+    sticker_emoji = as_string(jget(sticker, :emoji))
+
+    photo = best_photo(msg)
+    photo_id = as_string(jget(photo, :file_id))
+
+    video = jget(msg, :video)
+    video_id = as_string(jget(video, :file_id))
+
+    date_seconds = Int64(msg[:date])
+    time_str = Dates.format(Dates.unix2datetime(date_seconds), "yyyy-mm-dd HH:MM:SS")
+
+    others = JSON3.write(msg)
+
+    return DatabaseMessage(
+        msgid,
+        time_str,
+        chatid,
+        username,
+        user_id,
+        user_first_name,
+        sender_id,
+        sender_username,
+        sender_first_name,
+        reply_id,
+        quote_text,
+        via_bot_username,
+        text,
+        sticker_id,
+        sticker_emoji,
+        photo_id,
+        video_id,
+        String(others),
+    )
+end
+
+function _row_string(value)
+    (value === nothing || value === missing) && return missing
+    return String(value)
+end
+
+function _row_int(value)
+    (value === nothing || value === missing) && return missing
+    return Int64(value)
+end
+
+function _row_to_message(row)
+    return DatabaseMessage(
+        Int64(row.msgId),
+        String(row.Time),
+        Int64(row.ChatId),
+        _row_string(row.Username),
+        _row_int(row.UserId),
+        _row_string(row.UserFirstName),
+        _row_int(row.SenderChatId),
+        _row_string(row.SenderChatUsername),
+        _row_string(row.SenderChatFirstName),
+        _row_int(row.ReplyId),
+        _row_string(row.Quote),
+        _row_string(row.ViaBot),
+        _row_string(row.content),
+        _row_string(row.StickerId),
+        _row_string(row.StickerEmoji),
+        _row_string(row.Photo),
+        _row_string(row.Video),
+        String(row.Others),
+    )
+end
+
+"""
+    fetch_messages_after(db, chat_id, after_msg_id; limit=20)
+
+Return logged messages for `chat_id` with a Telegram message id strictly
+greater than `after_msg_id`, ordered oldest first.
+"""
+function fetch_messages_after(db, chat_id::Integer, after_msg_id::Integer;
+                              limit::Integer = 20)
+    rows = DBInterface.execute(
+        db,
+        """
+        SELECT msgId, Time, ChatId, Username, UserId, UserFirstName,
+               SenderChatId, SenderChatUsername, SenderChatFirstName,
+               ReplyId, Quote, ViaBot, content, StickerId, StickerEmoji,
+               Photo, Video, Others
+        FROM messages
+        WHERE ChatId = ? AND msgId > ?
+        ORDER BY msgId ASC, id ASC
+        LIMIT ?
+        """,
+        (Int64(chat_id), Int64(after_msg_id), Int(limit)),
+    )
+    result = DatabaseMessage[]
+    for row in rows
+        push!(result, _row_to_message(row))
+    end
+    return result
+end
+
+"""
+    max_message_id(db, chat_id)
+
+Return the largest logged Telegram message id for `chat_id`, or 0 when empty.
+"""
+function max_message_id(db, chat_id::Integer)
+    # Iterate directly: collecting SQLite.jl rows can read stale/missing values
+    # after the cursor is finalized.
+    for row in DBInterface.execute(
+        db,
+        "SELECT msgId FROM messages WHERE ChatId = ? ORDER BY msgId DESC, id DESC LIMIT 1",
+        (Int64(chat_id),),
+    )
+        value = row[:msgId]
+        (value === missing || value === nothing) && return Int64(0)
+        return Int64(value)
+    end
+    return Int64(0)
+end
+
+"""
+    save_note(db, topic, content)
+
+Insert or update a note by topic.
+"""
+function save_note(db, topic::AbstractString, content::AbstractString)
+    topic_clean = isempty(strip(topic)) ? "default" : String(topic)
+    DBInterface.execute(
+        db,
+        """
+        INSERT INTO notes (topic, content, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(topic) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at
+        """,
+        (topic_clean, String(content), string(Dates.now())),
+    )
+    return "Successfully saved note [$topic_clean]."
+end
+
+"""
+    read_notes(db, keyword)
+
+Search saved notes by keyword, or list the latest notes when `keyword` is empty.
+"""
+function read_notes(db, keyword::AbstractString)
+    rows = isempty(keyword) ?
+        DBInterface.execute(
+            db,
+            "SELECT topic, content, updated_at FROM notes ORDER BY updated_at DESC LIMIT 8",
+        ) :
+        DBInterface.execute(
+            db,
+            "SELECT topic, content, updated_at FROM notes WHERE topic LIKE ? OR content LIKE ? LIMIT 8",
+            ("%$(keyword)%", "%$(keyword)%"),
+        )
+    res = ["[$(r.topic)] ($(first(string(r.updated_at), 10))): $(r.content)" for r in rows]
+    return isempty(res) ? "No matching notes found." : join(res, "\n")
+end
+
+"""
+    search_history(db, chat_id, keyword, user_name=nothing)
+
+Search logged messages in a chat by keyword and optional username filter.
+"""
+function search_history(db, chat_id::Integer, keyword::AbstractString,
+                        user_name::Union{Nothing,AbstractString} = nothing)
+    uname = isnothing(user_name) ? "" : strip(user_name)
+    rows = isempty(uname) ?
+        DBInterface.execute(
+            db,
+            "SELECT Username, content, Time FROM messages WHERE ChatId = ? AND content LIKE ? ORDER BY id DESC LIMIT 12",
+            (Int64(chat_id), "%$(keyword)%"),
+        ) :
+        DBInterface.execute(
+            db,
+            "SELECT Username, content, Time FROM messages WHERE ChatId = ? AND content LIKE ? AND Username LIKE ? ORDER BY id DESC LIMIT 12",
+            (Int64(chat_id), "%$(keyword)%", "%$(uname)%"),
+        )
+    res = reverse(["[$(first(string(r.Time), 16))] $(r.Username): $(r.content)" for r in rows])
+    return isempty(res) ? "No matching messages found." : join(res, "\n")
+end
+
+end # module Database

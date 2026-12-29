@@ -1,0 +1,529 @@
+module Agent
+
+using Dates
+using HTTP
+using SQLite
+using PromptingTools
+
+const PT = PromptingTools
+
+using TgLogBot.Config: BotConfig
+import TgLogBot.Database
+using TgLogBot.Database: DatabaseMessage, fetch_messages_after, max_message_id
+using TgLogBot.Telegram: TelegramClient, send_message, react_message_emoji
+using TgLogBot.Sessions
+using TgLogBot.LLM: LLMClient, generate_text, run_tools
+using TgLogBot.Utils: truncate_text
+
+export AgentState, AgentStateStore, AgentContext, AgentTurnResult,
+       get_state, wake_agent!, note_incoming!, drain_wake!,
+       run_agent_turn, restore_agent_state!, format_message_batch,
+       build_timer_prompt, collect_image_paths, TOOLS, TOOL_MAP
+
+# ==============================================================================
+# 1. Agent State & Wake-up Handling
+# ==============================================================================
+
+mutable struct AgentState
+    lock::ReentrantLock
+    wake_ch::Channel{Symbol}
+    epoch::Int
+    last_seen_msg_id::Int
+    last_human_time::DateTime
+    last_bot_time::DateTime
+    msg_timestamps::Vector{DateTime}
+end
+
+AgentState() = AgentState(
+    ReentrantLock(),
+    Channel{Symbol}(1),
+    0,
+    0,
+    now(),
+    now() - Hour(1),
+    DateTime[],
+)
+
+mutable struct AgentStateStore
+    lock::ReentrantLock
+    states::Dict{Int,AgentState}
+end
+
+AgentStateStore() = AgentStateStore(ReentrantLock(), Dict{Int,AgentState}())
+
+function get_state(store::AgentStateStore, chat_id::Int)::AgentState
+    return lock(store.lock) do
+        get!(store.states, chat_id) do
+            AgentState()
+        end
+    end
+end
+
+function wake_agent!(state::AgentState)
+    lock(state.lock) do
+        if !isready(state.wake_ch)
+            put!(state.wake_ch, :wake)
+        end
+    end
+    return state
+end
+
+function drain_wake!(state::AgentState)
+    lock(state.lock) do
+        while isready(state.wake_ch)
+            try
+                take!(state.wake_ch)
+            catch
+                break
+            end
+        end
+    end
+    return state
+end
+
+"""
+Record an incoming human message for the agent, bump the turn epoch, and wake
+the chat worker. Bumping the epoch lets a pending reply detect that newer
+messages arrived while the model was thinking.
+"""
+function note_incoming!(state::AgentState)
+    now_t = now()
+    lock(state.lock) do
+        state.epoch += 1
+        state.last_human_time = now_t
+        push!(state.msg_timestamps, now_t)
+        cutoff = now_t - Hour(1)
+        filter!(t -> t >= cutoff, state.msg_timestamps)
+    end
+    wake_agent!(state)
+    return state
+end
+
+struct AgentContext
+    cfg::BotConfig
+    db::SQLite.DB
+    client::TelegramClient
+    llm::LLMClient
+    sessions::SessionStore
+    states::AgentStateStore
+end
+
+mutable struct TurnControl
+    lock::ReentrantLock
+    interrupted::Bool
+    reason::String
+end
+
+TurnControl() = TurnControl(ReentrantLock(), false, "")
+
+struct AgentTurnResult
+    sleep_minutes::Int
+    interrupted::Bool
+    reason::String
+end
+
+function restore_agent_state!(ctx::AgentContext, chat_id::Int, state::AgentState)
+    sm = get_session(ctx.sessions, chat_id)
+    snapshot = restore_state(sm)
+
+    lock(state.lock) do
+        if snapshot === nothing
+            # On a brand-new session, only process messages that arrive after
+            # this point instead of replaying the entire historical log.
+            state.last_seen_msg_id = Int(max_message_id(ctx.db, chat_id))
+        else
+            state.last_seen_msg_id = Int(get(snapshot, "last_seen_msg_id", state.last_seen_msg_id))
+            if haskey(snapshot, "last_human_time")
+                parsed = tryparse(DateTime, String(snapshot["last_human_time"]))
+                !isnothing(parsed) && (state.last_human_time = parsed)
+            end
+            if haskey(snapshot, "last_bot_time")
+                parsed = tryparse(DateTime, String(snapshot["last_bot_time"]))
+                !isnothing(parsed) && (state.last_bot_time = parsed)
+            end
+        end
+    end
+
+    return snapshot !== nothing
+end
+
+
+"""
+Find downloaded photo files for the given messages and return up to
+`cfg.max_images_per_turn` absolute paths.
+"""
+function collect_image_paths(cfg::BotConfig, chat_id::Int,
+                             messages::Vector{DatabaseMessage})::Vector{String}
+    cfg.max_images_per_turn <= 0 && return String[]
+    dir = joinpath(cfg.photo_dir, string(chat_id))
+    isdir(dir) || return String[]
+    paths = String[]
+    for m in Iterators.reverse(messages)
+        length(paths) >= cfg.max_images_per_turn && break
+        ismissing(m.Photo) && continue
+        pattern = Regex("^\\d{8}_\\d{6}_$(m.msgId)_")
+        files = sort(filter(f -> occursin(pattern, f), readdir(dir)))
+        isempty(files) && continue
+        candidate = joinpath(dir, files[1])
+        isfile(candidate) && push!(paths, abspath(candidate))
+    end
+    reverse!(paths)
+    return paths
+end
+
+# ==============================================================================
+# 2. Tool Definitions
+#    Arguments prefixed with `ctx_` are hidden from the LLM and injected at runtime.
+# ==============================================================================
+
+"""
+Record or update an important group chat note, todo item, member trait, or event.
+- `topic`: Short title or keyword.
+- `content`: Note content (keep within 100 characters).
+"""
+function save_note(ctx_db::SQLite.DB, topic::String, content::String)
+    return Database.save_note(ctx_db, topic, content)
+end
+
+"""
+Search saved notes by keyword.
+- `keyword`: Title or keyword to search for; pass an empty string `""` to list the latest 8 notes.
+"""
+function read_notes(ctx_db::SQLite.DB, keyword::String)
+    return Database.read_notes(ctx_db, keyword)
+end
+
+"""
+Search group chat message history.
+- `keyword`: Search keyword.
+- `user_name`: Optional member username filter (pass empty or null if not filtering).
+"""
+function search_history(ctx_db::SQLite.DB, ctx_chat_id::Int, keyword::String,
+                        user_name::Union{Nothing,String})
+    return Database.search_history(ctx_db, ctx_chat_id, keyword, user_name)
+end
+
+"""
+Fetch and extract plain text from a public web page.
+- `url`: Target URL (must start with `http://` or `https://`).
+"""
+function fetch_web(url::String)
+    # Block local/private network addresses to prevent SSRF.
+    if !occursin(r"^https?://", url) ||
+       occursin(r"(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)", url)
+        return "Access denied: invalid or private URL."
+    end
+    try
+        resp = HTTP.get(url, ["User-Agent" => "Mozilla/5.0"]; connect_timeout = 5, readtimeout = 8)
+        html = String(resp.body)
+        # Strip scripts/styles and HTML tags.
+        txt = replace(html, r"<(script|style|noscript)[^>]*>.*?</\1>"is => " ")
+        txt = replace(txt, r"<[^>]+>" => " ")
+        txt = strip(replace(txt, r"\s+" => " "))
+        return length(txt) > 2500 ? first(txt, 2500) * "...(truncated)" : String(txt)
+    catch e
+        return "Fetch failed: $(sprint(showerror, e))"
+    end
+end
+
+"""
+Send a message in the group chat.
+- `msg_id`: Specific message ID to reply to (e.g., 1042), or `0` for a regular message.
+- `text`: Short, conversational reply text.
+- `send_right_now`: Optional. By default, the reply is held back if newer messages arrived while you were thinking so the bot can restart with the fresh messages. Pass `true` only when the reply is still valid and urgent despite newer messages.
+"""
+function reply_message(
+    ctx_client::TelegramClient,
+    ctx_db::SQLite.DB,
+    ctx_chat_id::Int,
+    ctx_state::AgentState,
+    ctx_control::TurnControl,
+    ctx_turn_msg_id::Int,
+    msg_id::Int,
+    text::String,
+    send_right_now::Union{Nothing,Bool},
+)
+    blocked = if send_right_now === true
+        false
+    else
+        # Authoritative check against the database: if any newer message has
+        # been logged since this turn started, hold the reply back.
+        max_message_id(ctx_db, ctx_chat_id) > ctx_turn_msg_id
+    end
+
+    if blocked
+        lock(ctx_control.lock) do
+            ctx_control.interrupted = true
+            ctx_control.reason = "new_messages_arrived"
+        end
+        return "Reply not sent: new messages arrived while you were thinking. The bot will immediately start a new round with those messages."
+    end
+
+    send_message(
+        ctx_client,
+        ctx_chat_id,
+        truncate_text(text);
+        reply_to_message_id = msg_id,
+    )
+    lock(ctx_state.lock) do
+        ctx_state.last_bot_time = now()
+    end
+    return "Message sent."
+end
+
+"""
+React to a specific message with a single emoji (without sending text).
+- `msg_id`: Target message ID.
+- `emoji`: A single emoji such as 😂, 🤡, 🔥, 👍, 👀, ❤️.
+"""
+function react_emoji(ctx_client::TelegramClient, ctx_chat_id::Int, msg_id::Int, emoji::String)
+    react_message_emoji(ctx_client, ctx_chat_id, msg_id, emoji)
+    return "Reacted with $emoji on message $msg_id."
+end
+
+"""
+Finish the current thinking round and sleep until new messages arrive or the timer expires.
+- `wake_in_minutes`: Minutes to sleep if the chat stays quiet (recommended: 3 to 120).
+"""
+function finish_and_sleep(wake_in_minutes::Int)
+    mins = clamp(wake_in_minutes, 1, 120)
+    return "Entering sleep for $mins minutes."
+end
+
+const TOOL_FUNCS = [
+    save_note,
+    read_notes,
+    search_history,
+    fetch_web,
+    reply_message,
+    react_emoji,
+    finish_and_sleep,
+]
+
+const TOOL_MAP = merge((PT.tool_call_signature(fn; hidden_fields = [r"^ctx_"]) for fn in TOOL_FUNCS)...)
+const TOOLS = collect(values(TOOL_MAP))
+
+# ==============================================================================
+# 3. Prompt Formatting & Agent Execution Loop
+# ==============================================================================
+
+function _display_name(m::DatabaseMessage)
+    parts = String[]
+    if !ismissing(m.UserFirstName) && !isempty(strip(String(m.UserFirstName)))
+        push!(parts, String(m.UserFirstName))
+    end
+    if !ismissing(m.Username) && !isempty(strip(String(m.Username)))
+        push!(parts, "@" * String(m.Username))
+    end
+    if isempty(parts) && !ismissing(m.SenderChatFirstName) &&
+       !isempty(strip(String(m.SenderChatFirstName)))
+        push!(parts, String(m.SenderChatFirstName))
+    end
+    if isempty(parts) && !ismissing(m.SenderChatUsername) &&
+       !isempty(strip(String(m.SenderChatUsername)))
+        push!(parts, "@" * String(m.SenderChatUsername))
+    end
+    isempty(parts) && return "unknown"
+    return join(parts, " ")
+end
+
+function _message_text(m::DatabaseMessage)
+    if !ismissing(m.content) && !isempty(strip(String(m.content)))
+        return String(m.content)
+    end
+    if !ismissing(m.StickerEmoji) && !isempty(String(m.StickerEmoji))
+        return "[sticker $(m.StickerEmoji)]"
+    end
+    if !ismissing(m.Photo)
+        return "[photo]"
+    end
+    if !ismissing(m.Video)
+        return "[video]"
+    end
+    return "[non-text message]"
+end
+
+"""
+Format a batch of logged messages into a prompt for the agent.
+"""
+function format_message_batch(chat_id::Int, messages::Vector{DatabaseMessage})
+    lines = String[]
+    for m in messages
+        reply = ismissing(m.ReplyId) ? "" : " (reply_to=$(m.ReplyId))"
+        push!(lines, "[$(m.Time)] msg_id=$(m.msgId)$(reply) $(_display_name(m)): $(_message_text(m))")
+    end
+    body = join(lines, "\n")
+    return """
+    The following new messages were posted in this group chat (chat_id = $chat_id):
+
+    $body
+
+    Downloaded photo images from these messages, if any, are attached to this prompt.
+    Review the conversation, decide whether to reply, react, or stay silent, and call finish_and_sleep when you are done with this round.
+    """
+end
+
+"""
+Build a prompt for a timer wake-up when no new messages are waiting.
+"""
+function build_timer_prompt(chat_id::Int, state::AgentState)
+    return lock(state.lock) do
+        last_human = string(state.last_human_time)
+        last_bot = string(state.last_bot_time)
+        """
+        [Wake-up timer] No new group messages are waiting.
+        Current time: $(now())
+        Chat ID: $chat_id
+        Last human message time: $last_human
+        Last bot reply time: $last_bot
+
+        Review the current state and recent context. If there is nothing useful to do, simply call finish_and_sleep again.
+        """
+    end
+end
+
+function _state_snapshot(state::AgentState)
+    return lock(state.lock) do
+        Dict{String,Any}(
+            "last_seen_msg_id" => state.last_seen_msg_id,
+            "last_human_time" => string(state.last_human_time),
+            "last_bot_time" => string(state.last_bot_time),
+        )
+    end
+end
+
+"""
+Run one agent turn for a chat.
+
+Returns `AgentTurnResult`; `interrupted` is true when a reply was held back
+because newer messages arrived and the worker should immediately start another
+round.
+"""
+function run_agent_turn(
+    ctx::AgentContext,
+    chat_id::Int,
+    system_prompt::AbstractString,
+    user_prompt::AbstractString;
+    max_steps::Int = ctx.cfg.max_steps,
+    default_sleep_minutes::Int = ctx.cfg.default_sleep_minutes,
+    images::AbstractVector{<:AbstractString} = String[],
+)::AgentTurnResult
+    state = get_state(ctx.states, chat_id)
+    sm = get_session(ctx.sessions, chat_id)
+
+    # Record incoming user turn immediately to disk, including image path metadata.
+    append_message!(sm, PT.UserMessage(String(user_prompt)); images = images)
+
+    turn_msg_id = lock(state.lock) do
+        state.last_seen_msg_id
+    end
+    control = TurnControl()
+    context = Dict{Symbol,Any}(
+        :ctx_db => ctx.db,
+        :ctx_chat_id => chat_id,
+        :ctx_client => ctx.client,
+        :ctx_state => state,
+        :ctx_turn_msg_id => turn_msg_id,
+        :ctx_control => control,
+    )
+
+    sleep_minutes = default_sleep_minutes
+    result = AgentTurnResult(sleep_minutes, false, "")
+
+    try
+        for _ in 1:max_steps
+            # Compact before inference if approaching the configured context limit.
+            summarize = prompt -> begin
+                msg = generate_text(ctx.llm, prompt)
+                isnothing(msg.content) ? "" : string(msg.content)
+            end
+            maybe_compact!(
+                sm,
+                system_prompt,
+                summarize;
+                context_window = ctx.cfg.context_window,
+                reserve_tokens = ctx.cfg.reserve_tokens,
+                keep_recent_tokens = ctx.cfg.keep_recent_tokens,
+            )
+
+            conv = build_context(sm, system_prompt)
+            conv_out = run_tools(ctx.llm, conv, TOOLS)
+            last_msg = conv_out[end]
+            append_message!(sm, last_msg)
+
+            !(last_msg isa PT.AIToolRequest) && break
+
+            should_sleep = false
+            for tc in last_msg.tool_calls
+                already_interrupted = lock(control.lock) do
+                    control.interrupted
+                end
+                if already_interrupted
+                    tc.content = "Skipped: turn interrupted because new messages arrived."
+                    append_message!(sm, tc)
+                    continue
+                end
+
+                tool = get(TOOL_MAP, String(tc.name), nothing)
+                if isnothing(tool)
+                    tc.content = "Error: unknown tool '$(tc.name)'."
+                    append_message!(sm, tc)
+                    continue
+                end
+
+                args = isnothing(tc.args) ? Dict{Symbol,Any}() : Dict{Symbol,Any}(tc.args)
+                if String(tc.name) == "search_history" && !haskey(args, :user_name)
+                    args[:user_name] = nothing
+                end
+                if String(tc.name) == "reply_message" && !haskey(args, :send_right_now)
+                    args[:send_right_now] = false
+                end
+
+                tc.content = try
+                    string(PT.execute_tool(tool.callable, args, context))
+                catch e
+                    "Tool execution error: $(sprint(showerror, e))"
+                end
+                # Persist each tool result right after execution for crash safety.
+                append_message!(sm, tc)
+
+                if String(tc.name) == "finish_and_sleep"
+                    wake_min = try
+                        clamp(Int(get(args, :wake_in_minutes, default_sleep_minutes)), 1, 120)
+                    catch
+                        default_sleep_minutes
+                    end
+                    sleep_minutes = wake_min
+                    should_sleep = true
+                end
+            end
+
+            interrupted = lock(control.lock) do
+                control.interrupted
+            end
+            if interrupted
+                result = AgentTurnResult(
+                    sleep_minutes,
+                    true,
+                    lock(control.lock) do
+                        control.reason
+                    end,
+                )
+                break
+            end
+
+            should_sleep && break
+        end
+
+        if !result.interrupted
+            result = AgentTurnResult(sleep_minutes, false, "")
+        end
+    finally
+        # Snapshot AgentState cursor so restarts do not re-process old Telegram messages.
+        append_state!(sm, _state_snapshot(state))
+    end
+
+    return result
+end
+
+end # module Agent
