@@ -9,7 +9,8 @@ using TgLogBot.Utils: jget, as_string, as_int, best_photo
 
 export DatabaseMessage, initialize_db, insert_message, to_database_message,
        save_note, read_notes, search_history, fetch_messages_after,
-       fetch_messages_around, max_message_id, message_sticker_id
+       fetch_messages_around, max_message_id, message_sticker_id,
+       message_media_unique_id
 
 struct DatabaseMessage
     msgId::Int64
@@ -318,6 +319,34 @@ function message_sticker_id(db, chat_id::Integer, msg_id::Integer)
     )
         value = row[:StickerId]
         return (value === missing || value === nothing) ? nothing : String(value)
+    end
+    return nothing
+end
+
+"""
+    message_media_unique_id(m::DatabaseMessage)
+
+Extract the Telegram `file_unique_id` for the message's sticker or best photo
+from the raw JSON stored in `Others`, or return `nothing`.
+"""
+function message_media_unique_id(m::DatabaseMessage)
+    isempty(m.Others) && return nothing
+    msg = try
+        JSON3.read(m.Others)
+    catch
+        return nothing
+    end
+    if !ismissing(m.StickerId)
+        sticker = jget(msg, :sticker)
+        raw = jget(sticker, :file_unique_id)
+        (raw !== nothing && raw !== missing && !isempty(String(raw))) &&
+            return String(raw)
+    end
+    if !ismissing(m.Photo)
+        photo = best_photo(msg)
+        raw = jget(photo, :file_unique_id)
+        (raw !== nothing && raw !== missing && !isempty(String(raw))) &&
+            return String(raw)
     end
     return nothing
 end

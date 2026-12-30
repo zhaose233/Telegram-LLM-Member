@@ -1,6 +1,6 @@
 module Utils
 
-export jget, as_string, as_int, best_photo, truncate_text
+export jget, as_string, as_int, best_photo, truncate_text, safe_media_stem, find_media_file
 
 """
     jget(obj, key, default=nothing)
@@ -45,6 +45,35 @@ function best_photo(msg)
         end
     end
     return best
+end
+
+"""
+    safe_media_stem(value)
+
+Convert a Telegram `file_unique_id` into a safe filename stem.
+"""
+function safe_media_stem(value::AbstractString)
+    stem = replace(String(value), r"[^A-Za-z0-9_-]" => "_")
+    return isempty(stem) ? "file" : stem
+end
+
+"""
+    find_media_file(dir, stem)
+
+Return the first downloaded media file in `dir` whose filename stem equals
+`stem` (PNG preferred when multiple conversions exist), or `nothing`.
+"""
+function find_media_file(dir::AbstractString, stem::AbstractString)
+    isdir(dir) || return nothing
+    matches = String[]
+    for name in readdir(dir)
+        path = joinpath(dir, name)
+        isfile(path) || continue
+        splitext(name)[1] == stem && push!(matches, path)
+    end
+    isempty(matches) && return nothing
+    sort!(matches, by = p -> endswith(lowercase(p), ".png") ? 0 : 1)
+    return matches[1]
 end
 
 """

@@ -10,12 +10,13 @@ const PT = PromptingTools
 using TgLogBot.Config: BotConfig
 import TgLogBot.Database
 using TgLogBot.Database:
-    DatabaseMessage, fetch_messages_after, max_message_id, message_sticker_id
+    DatabaseMessage, fetch_messages_after, max_message_id, message_sticker_id,
+    message_media_unique_id
 using TgLogBot.Telegram: TelegramClient, send_message, react_message_emoji
 import TgLogBot.Telegram
 using TgLogBot.Sessions
 using TgLogBot.LLM: LLMClient, generate_text, run_tools
-using TgLogBot.Utils: truncate_text
+using TgLogBot.Utils: truncate_text, safe_media_stem, find_media_file
 
 export AgentState, AgentStateStore, AgentContext, AgentTurnResult,
        get_state, wake_agent!, note_incoming!, drain_wake!,
@@ -164,11 +165,17 @@ function collect_image_paths(cfg::BotConfig, chat_id::Int,
     for m in Iterators.reverse(messages)
         length(paths) >= cfg.max_images_per_turn && break
         (ismissing(m.Photo) && ismissing(m.StickerId)) && continue
-        pattern = Regex("^\\d{8}_\\d{6}_$(m.msgId)_")
-        files = sort(filter(f -> occursin(pattern, f), readdir(dir)))
-        isempty(files) && continue
-        candidate = joinpath(dir, files[1])
-        isfile(candidate) && push!(paths, abspath(candidate))
+        unique_id = message_media_unique_id(m)
+        key = if unique_id !== nothing
+            unique_id
+        elseif !ismissing(m.StickerId)
+            String(m.StickerId)
+        else
+            String(m.Photo)
+        end
+        candidate = find_media_file(dir, safe_media_stem(key))
+        candidate === nothing && continue
+        push!(paths, abspath(candidate))
     end
     reverse!(paths)
     return paths

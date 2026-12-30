@@ -135,14 +135,15 @@ are downloaded too (animated/video stickers are skipped because they are only
 logged). Files are saved under `<photo_dir>/<chat_id>/`:
 
 ```
-<YYYYMMDD_HHMMSS>_<msgId>_<file_unique_id>.<ext>           # photos
-<YYYYMMDD_HHMMSS>_<msgId>_sticker_<file_unique_id>.png     # static stickers
+<photo_dir>/<chat_id>/<file_unique_id>.<ext>        # photos
+<photo_dir>/<chat_id>/<file_unique_id>.png          # static stickers
 ```
 
 Static WebP stickers are converted to PNG with ImageMagick so multimodal
-models can read them. If the destination file already exists, the download is
-skipped. Download failures are logged and never prevent the message from being
-stored in SQLite.
+models can read them. Files are named by Telegram's `file_unique_id`, so sending
+the same photo or sticker again reuses the existing file without re-downloading.
+Download failures are logged and never prevent the message from being stored in
+SQLite.
 
 When the agent processes a batch of new messages, downloaded photos and static
 sticker images for those messages are attached to the prompt as local images

@@ -4,7 +4,7 @@ using Dates
 using SQLite
 using ImageMagick
 
-using TgLogBot.Utils: best_photo, truncate_text, jget
+using TgLogBot.Utils: best_photo, truncate_text, jget, safe_media_stem, find_media_file
 using TgLogBot.Config: BotConfig, load_config, admin_chat_id
 using TgLogBot.Database:
     DatabaseMessage, initialize_db, insert_message, to_database_message,
@@ -75,9 +75,8 @@ end
     download_message_photo(client, cfg, msg)
 
 Download the largest photo of `msg` into
-`<photo_dir>/<chat_id>/<YYYYMMDD_HHMMSS>_<msgId>_<file_unique_id>.<ext>`.
-Returns the saved path, or `nothing` when the message has no photo or the
-file already exists.
+`<photo_dir>/<chat_id>/<file_unique_id>.<ext>`. Returns the saved path, or
+`nothing` when the message has no photo or the file already exists.
 """
 function download_message_photo(client::TelegramClient, cfg::BotConfig, msg)
     photo = best_photo(msg)
@@ -88,29 +87,24 @@ function download_message_photo(client::TelegramClient, cfg::BotConfig, msg)
     file_id = String(file_id_raw)
     isempty(file_id) && return nothing
 
-    file_path = get_file_path(client, file_id)
-
     msgid = Int64(msg[:message_id])
     chatid = Int64(msg[:chat][:id])
-    date_seconds = Int64(msg[:date])
-    stamp = Dates.format(Dates.unix2datetime(date_seconds), "yyyymmdd_HHMMSS")
-
-    ext = splitext(file_path)[2]
-    isempty(ext) && (ext = ".jpg")
-
     unique_id_raw = jget(photo, :file_unique_id)
-    base = (unique_id_raw === nothing || unique_id_raw === missing) ?
-        basename(file_path) : String(unique_id_raw)
-    safe = replace(base, r"[^A-Za-z0-9_.-]" => "_")
-    if !endswith(lowercase(safe), lowercase(ext))
-        safe *= ext
-    end
+    key = (unique_id_raw === nothing || unique_id_raw === missing || isempty(String(unique_id_raw))) ?
+          "msg_$(chatid)_$(msgid)" : String(unique_id_raw)
+    stem = safe_media_stem(key)
+    dir = joinpath(cfg.photo_dir, string(chatid))
 
-    dest = joinpath(cfg.photo_dir, string(chatid), "$(stamp)_$(msgid)_$(safe)")
-    if isfile(dest)
-        println("Photo already downloaded: ", dest)
+    existing = find_media_file(dir, stem)
+    if existing !== nothing
+        println("Photo already downloaded: ", existing)
         return nothing
     end
+
+    file_path = get_file_path(client, file_id)
+    ext = splitext(file_path)[2]
+    isempty(ext) && (ext = ".jpg")
+    dest = joinpath(dir, stem * ext)
 
     download_file(client, file_path, dest)
     println("Downloaded photo: ", dest)
@@ -131,10 +125,9 @@ end
     download_message_sticker(client, cfg, msg)
 
 Download a static sticker (animated/video stickers are skipped) into
-`<photo_dir>/<chat_id>/<YYYYMMDD_HHMMSS>_<msgId>_sticker_<file_unique_id>.<ext>`.
-WebP stickers are converted to PNG so vision models can read them. Returns the
-saved path, or `nothing` when the message has no static sticker or it already
-exists.
+`<photo_dir>/<chat_id>/<file_unique_id>.<ext>`. WebP stickers are converted to
+PNG so vision models can read them. Returns the saved path, or `nothing` when
+the message has no static sticker or it already exists.
 """
 function download_message_sticker(client::TelegramClient, cfg::BotConfig, msg)
     sticker = jget(msg, :sticker)
@@ -147,35 +140,29 @@ function download_message_sticker(client::TelegramClient, cfg::BotConfig, msg)
     file_id = String(file_id_raw)
     isempty(file_id) && return nothing
 
-    file_path = get_file_path(client, file_id)
-
     msgid = Int64(msg[:message_id])
     chatid = Int64(msg[:chat][:id])
-    date_seconds = Int64(msg[:date])
-    stamp = Dates.format(Dates.unix2datetime(date_seconds), "yyyymmdd_HHMMSS")
+    unique_id_raw = jget(sticker, :file_unique_id)
+    key = (unique_id_raw === nothing || unique_id_raw === missing || isempty(String(unique_id_raw))) ?
+          "msg_$(chatid)_$(msgid)_sticker" : String(unique_id_raw)
+    stem = safe_media_stem(key)
+    dir = joinpath(cfg.photo_dir, string(chatid))
 
+    existing = find_media_file(dir, stem)
+    if existing !== nothing
+        println("Sticker already downloaded: ", existing)
+        return nothing
+    end
+
+    file_path = get_file_path(client, file_id)
     ext = lowercase(splitext(file_path)[2])
     isempty(ext) && (ext = ".webp")
 
-    unique_id_raw = jget(sticker, :file_unique_id)
-    base = (unique_id_raw === nothing || unique_id_raw === missing) ?
-        basename(file_path) : String(unique_id_raw)
-    safe = replace(base, r"[^A-Za-z0-9_.-]" => "_")
-    stem = splitext(safe)[1]
-    isempty(stem) && (stem = "sticker")
-
-    dir = joinpath(cfg.photo_dir, string(chatid))
     if ext == ".webp"
-        final_dest = joinpath(dir, "$(stamp)_$(msgid)_sticker_$(stem).png")
-        if isfile(final_dest)
-            println("Sticker already downloaded: ", final_dest)
-            return nothing
-        end
-        raw_dest = joinpath(dir, "$(stamp)_$(msgid)_sticker_$(stem).webp")
+        final_dest = joinpath(dir, stem * ".png")
+        raw_dest = joinpath(dir, stem * ".webp")
         try
-            if !isfile(raw_dest)
-                download_file(client, file_path, raw_dest)
-            end
+            download_file(client, file_path, raw_dest)
             _convert_webp_to_png(raw_dest, final_dest)
             rm(raw_dest; force = true)
             println("Downloaded sticker: ", final_dest)
@@ -186,11 +173,7 @@ function download_message_sticker(client::TelegramClient, cfg::BotConfig, msg)
             return isfile(raw_dest) ? raw_dest : nothing
         end
     else
-        dest = joinpath(dir, "$(stamp)_$(msgid)_sticker_$(stem)$(ext)")
-        if isfile(dest)
-            println("Sticker already downloaded: ", dest)
-            return nothing
-        end
+        dest = joinpath(dir, stem * ext)
         download_file(client, file_path, dest)
         println("Downloaded sticker: ", dest)
         return dest

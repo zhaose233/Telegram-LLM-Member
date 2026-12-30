@@ -138,9 +138,7 @@ using PromptingTools
                 # Photo download used the largest photo's file_id and saved bytes.
                 @test any(req -> occursin("/getFile", req.target) &&
                                  JSON3.read(req.body)[:file_id] == "photo-big", requests)
-                stamp = Dates.format(Dates.unix2datetime(1746029022), "yyyymmdd_HHMMSS")
-                expected_file = joinpath(photo_dir, "-1001687785734",
-                    "$(stamp)_7_UNIQ1.jpg")
+                expected_file = joinpath(photo_dir, "-1001687785734", "UNIQ1.jpg")
                 @test isfile(expected_file)
                 @test read(expected_file, String) == "FAKEJPEGDATA"
 
