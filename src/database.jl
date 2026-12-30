@@ -9,7 +9,7 @@ using TgLogBot.Utils: jget, as_string, as_int, best_photo
 
 export DatabaseMessage, initialize_db, insert_message, to_database_message,
        save_note, read_notes, search_history, fetch_messages_after,
-       max_message_id
+       fetch_messages_around, max_message_id
 
 struct DatabaseMessage
     msgId::Int64
@@ -213,26 +213,72 @@ end
 Return logged messages for `chat_id` with a Telegram message id strictly
 greater than `after_msg_id`, ordered oldest first.
 """
-function fetch_messages_after(db, chat_id::Integer, after_msg_id::Integer;
-                              limit::Integer = 20)
-    rows = DBInterface.execute(
-        db,
-        """
-        SELECT msgId, Time, ChatId, Username, UserId, UserFirstName,
-               SenderChatId, SenderChatUsername, SenderChatFirstName,
-               ReplyId, Quote, ViaBot, content, StickerId, StickerEmoji,
-               Photo, Video, Others
-        FROM messages
-        WHERE ChatId = ? AND msgId > ?
-        ORDER BY msgId ASC, id ASC
-        LIMIT ?
-        """,
-        (Int64(chat_id), Int64(after_msg_id), Int(limit)),
-    )
+const MESSAGE_COLUMNS = """
+    msgId, Time, ChatId, Username, UserId, UserFirstName,
+    SenderChatId, SenderChatUsername, SenderChatFirstName,
+    ReplyId, Quote, ViaBot, content, StickerId, StickerEmoji,
+    Photo, Video, Others
+"""
+
+function _query_messages(db, sql::AbstractString, params)
     result = DatabaseMessage[]
-    for row in rows
+    for row in DBInterface.execute(db, sql, params)
         push!(result, _row_to_message(row))
     end
+    return result
+end
+
+function fetch_messages_after(db, chat_id::Integer, after_msg_id::Integer;
+                              limit::Integer = 20)
+    return _query_messages(
+        db,
+        "SELECT $MESSAGE_COLUMNS FROM messages " *
+        "WHERE ChatId = ? AND msgId > ? " *
+        "ORDER BY msgId ASC, id ASC LIMIT ?",
+        (Int64(chat_id), Int64(after_msg_id), Int(limit)),
+    )
+end
+
+"""
+    fetch_messages_around(db, chat_id, msg_id; before=5, after=5)
+
+Return up to `before` messages before `msg_id`, the message itself when
+present, and up to `after` messages after it, ordered chronologically.
+"""
+function fetch_messages_around(db, chat_id::Integer, msg_id::Integer;
+                               before::Integer = 5, after::Integer = 5)
+    nbefore = clamp(Int(before), 0, 50)
+    nafter = clamp(Int(after), 0, 50)
+
+    before_msgs = nbefore == 0 ? DatabaseMessage[] : _query_messages(
+        db,
+        "SELECT $MESSAGE_COLUMNS FROM messages " *
+        "WHERE ChatId = ? AND msgId < ? " *
+        "ORDER BY msgId DESC, id DESC LIMIT ?",
+        (Int64(chat_id), Int64(msg_id), nbefore),
+    )
+    reverse!(before_msgs)
+
+    center_msgs = _query_messages(
+        db,
+        "SELECT $MESSAGE_COLUMNS FROM messages " *
+        "WHERE ChatId = ? AND msgId = ? " *
+        "ORDER BY id ASC LIMIT 1",
+        (Int64(chat_id), Int64(msg_id)),
+    )
+
+    after_msgs = nafter == 0 ? DatabaseMessage[] : _query_messages(
+        db,
+        "SELECT $MESSAGE_COLUMNS FROM messages " *
+        "WHERE ChatId = ? AND msgId > ? " *
+        "ORDER BY msgId ASC, id ASC LIMIT ?",
+        (Int64(chat_id), Int64(msg_id), nafter),
+    )
+
+    result = DatabaseMessage[]
+    append!(result, before_msgs)
+    append!(result, center_msgs)
+    append!(result, after_msgs)
     return result
 end
 

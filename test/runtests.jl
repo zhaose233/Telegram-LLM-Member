@@ -230,6 +230,8 @@ using PromptingTools
             msgs = fetch_messages_after(db, -1001, 7)
             @test length(msgs) == 1
             @test msgs[1].msgId == 8
+            @test [m.msgId for m in fetch_messages_around(db, -1001, 8; before = 1, after = 0)] == [7, 8]
+            @test occursin("msg_id=8", TgLogBot.get_messages_around(db, -1001, 8, 1, 1))
             @test occursin("saved", save_note(db, "topic", "note content"))
             @test occursin("note content", read_notes(db, "topic"))
             @test occursin("hello world", search_history(db, -1001, "hello"))

@@ -143,7 +143,8 @@ disk.
   bot timestamps, epoch, wake channel) restored from the latest session state
   snapshot on startup.
 - New messages are logged first, then wake the chat worker. The worker sends
-  unread messages to the model with tools for notes, chat history search, web
+  unread messages to the model with tools for notes, chat history search,
+  reading messages around a specific message id (`get_messages_around`), web
   fetching, replying, emoji reactions, and `finish_and_sleep`.
 - Sessions are append-only JSONL trees under `SessionsDir`; older context is
   summarized with the same local model when it approaches `ContextWindow`.

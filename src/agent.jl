@@ -18,7 +18,8 @@ using TgLogBot.Utils: truncate_text
 export AgentState, AgentStateStore, AgentContext, AgentTurnResult,
        get_state, wake_agent!, note_incoming!, drain_wake!,
        run_agent_turn, restore_agent_state!, format_message_batch,
-       build_timer_prompt, collect_image_paths, TOOLS, TOOL_MAP
+       build_timer_prompt, collect_image_paths, get_messages_around,
+       TOOLS, TOOL_MAP
 
 # ==============================================================================
 # 1. Agent State & Wake-up Handling
@@ -204,6 +205,30 @@ function search_history(ctx_db::SQLite.DB, ctx_chat_id::Int, keyword::String,
 end
 
 """
+Read messages around a specific Telegram message id.
+- `msg_id`: Target Telegram message id.
+- `before`: Optional number of messages before it (default 5, 0-50).
+- `after`: Optional number of messages after it (default 5, 0-50).
+"""
+function get_messages_around(ctx_db::SQLite.DB, ctx_chat_id::Int, msg_id::Int,
+                             before::Union{Nothing,Int},
+                             after::Union{Nothing,Int})
+    nbefore = isnothing(before) ? 5 : before
+    nafter = isnothing(after) ? 5 : after
+    msgs = Database.fetch_messages_around(
+        ctx_db, ctx_chat_id, msg_id;
+        before = nbefore, after = nafter,
+    )
+    isempty(msgs) && return "No messages found around msg_id $msg_id."
+    lines = String[]
+    for m in msgs
+        reply = ismissing(m.ReplyId) ? "" : " (reply_to=$(m.ReplyId))"
+        push!(lines, "[$(m.Time)] msg_id=$(m.msgId)$(reply) $(_display_name(m)): $(_message_text(m))")
+    end
+    return "Messages around msg_id=$msg_id (chat_id=$ctx_chat_id):\n" * join(lines, "\n")
+end
+
+"""
 Fetch and extract plain text from a public web page.
 - `url`: Target URL (must start with `http://` or `https://`).
 """
@@ -294,6 +319,7 @@ const TOOL_FUNCS = [
     save_note,
     read_notes,
     search_history,
+    get_messages_around,
     fetch_web,
     reply_message,
     react_emoji,
@@ -472,6 +498,10 @@ function run_agent_turn(
                 end
                 if String(tc.name) == "reply_message" && !haskey(args, :send_right_now)
                     args[:send_right_now] = false
+                end
+                if String(tc.name) == "get_messages_around"
+                    !haskey(args, :before) && (args[:before] = nothing)
+                    !haskey(args, :after) && (args[:after] = nothing)
                 end
 
                 tc.content = try
