@@ -89,7 +89,9 @@ max_tokens = 1024
   session compaction (`reserve_tokens + keep_recent_tokens` must be smaller than
   `context_window`).
 - `system_prompt` is a normal TOML string, so multiline prompts work naturally
-  with `"""..."""`.
+  with `"""..."""`. `config.toml.example` includes the default persona prompt
+  with style guidance (short casual replies, no trailing periods, few dashes)
+  and tool instructions.
 
 ## Running
 
@@ -162,8 +164,18 @@ images that are still on disk.
   fetching, replying, emoji reactions, sending stickers (`send_sticker`), posting
   thoughts to the fixed `thought_chat_id` channel (`send_thought`), and
   `finish_and_sleep`.
-- `send_sticker` can send a Telegram sticker file id directly or resend the
-  sticker from a logged message via `from_msg_id`.
+- Available agent tools:
+  - `reply_message` sends a Telegram text reply and aborts by default if newer
+    messages arrived since the turn started (`send_right_now = true` overrides).
+  - `react_emoji` adds a single emoji reaction without the stale-reply guard.
+  - `send_sticker` sends a sticker by `sticker_id` or resends the sticker from a
+    logged message via `from_msg_id`; `reply_to_msg_id` is optional.
+  - `send_thought` posts a short musing to the fixed `thought_chat_id` channel.
+  - `get_messages_around` reads messages before and after a specific message id.
+  - `search_history` searches logged messages by keyword and optional username.
+  - `save_note` / `read_notes` persist important facts in the `notes` table.
+  - `fetch_web` fetches and extracts text from a public web page.
+  - `finish_and_sleep` ends the current round and sets the idle wake timer.
 - Sessions are append-only JSONL trees under `sessions_dir`; older context is
   summarized with the same local model when it approaches `context_window`.
 - **Stale reply guard:** `reply_message` checks by default whether any newer
