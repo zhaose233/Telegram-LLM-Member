@@ -354,12 +354,9 @@ function format_message_batch(chat_id::Int, messages::Vector{DatabaseMessage})
     end
     body = join(lines, "\n")
     return """
-    The following new messages were posted in this group chat (chat_id = $chat_id):
+    New messages (chat_id = $chat_id):
 
     $body
-
-    Downloaded photo images from these messages, if any, are attached to this prompt.
-    Review the conversation, decide whether to reply, react, or stay silent, and call finish_and_sleep when you are done with this round.
     """
 end
 
@@ -376,8 +373,6 @@ function build_timer_prompt(chat_id::Int, state::AgentState)
         Chat ID: $chat_id
         Last human message time: $last_human
         Last bot reply time: $last_bot
-
-        Review the current state and recent context. If there is nothing useful to do, simply call finish_and_sleep again.
         """
     end
 end
