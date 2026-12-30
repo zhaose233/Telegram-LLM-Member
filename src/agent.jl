@@ -429,7 +429,7 @@ function run_agent_turn(
         for _ in 1:max_steps
             # Compact before inference if approaching the configured context limit.
             summarize = prompt -> begin
-                msg = generate_text(ctx.llm, prompt)
+                msg = generate_text(ctx.llm, prompt; system_prompt = system_prompt)
                 isnothing(msg.content) ? "" : string(msg.content)
             end
             maybe_compact!(

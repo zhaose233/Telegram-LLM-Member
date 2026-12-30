@@ -53,15 +53,25 @@ function LLMClient(;
 end
 
 """
-    generate_text(client, prompt)
+    generate_text(client, prompt; system_prompt=nothing)
 
-Generate a plain text completion with the configured local model.
+Generate a plain text completion with the configured local model. When
+`system_prompt` is given, it is sent as a real system message.
 """
-function generate_text(client::LLMClient, prompt::AbstractString)
+function generate_text(client::LLMClient, prompt::AbstractString;
+                       system_prompt::Union{Nothing,AbstractString} = nothing)
+    input = if isnothing(system_prompt) || isempty(strip(system_prompt))
+        prompt
+    else
+        PT.AbstractMessage[
+            PT.SystemMessage(String(system_prompt)),
+            PT.UserMessage(String(prompt)),
+        ]
+    end
     return lock(client.lock) do
         PT.aigenerate(
             client.schema,
-            prompt;
+            input;
             model = client.model,
             api_key = client.api_key,
             api_kwargs = client.api_kwargs,
