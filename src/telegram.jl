@@ -6,8 +6,8 @@ using JSON3
 using TgLogBot.Utils: jget
 
 export TelegramAPIError, TelegramClient, api_call, get_updates,
-       get_file_path, download_file, send_message, react_message_emoji,
-       extract_update_message
+       get_file_path, download_file, send_message, send_sticker,
+       react_message_emoji, extract_update_message
 
 const DEFAULT_API_BASE = "https://api.telegram.org"
 
@@ -28,7 +28,7 @@ end
     TelegramClient(token; base_url=DEFAULT_API_BASE)
 
 Create a Telegram Bot API client. The API base URL is configured in
-`config.ini` (`[Bot] ApiBase`).
+`config.toml` (`[bot] api_base`).
 """
 function TelegramClient(token::AbstractString)
     return TelegramClient(String(token), DEFAULT_API_BASE)
@@ -132,6 +132,24 @@ function send_message(client::TelegramClient, chat_id, text::AbstractString;
         payload["reply_parameters"] = Dict("message_id" => Int(reply_to_message_id))
     end
     return api_call(client, "sendMessage"; payload = payload, timeout = 60)
+end
+
+"""
+    send_sticker(client, chat_id, sticker; reply_to_message_id=0)
+
+Send a sticker by Telegram `file_id` (or any sticker reference accepted by
+`sendSticker`), optionally as a reply to another message.
+"""
+function send_sticker(client::TelegramClient, chat_id, sticker::AbstractString;
+                      reply_to_message_id::Integer = 0)
+    payload = Dict{String,Any}(
+        "chat_id" => chat_id,
+        "sticker" => String(sticker),
+    )
+    if reply_to_message_id > 0
+        payload["reply_parameters"] = Dict("message_id" => Int(reply_to_message_id))
+    end
+    return api_call(client, "sendSticker"; payload = payload, timeout = 60)
 end
 
 """

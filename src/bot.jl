@@ -2,6 +2,7 @@ module Bot
 
 using Dates
 using SQLite
+using ImageMagick
 
 using TgLogBot.Utils: best_photo, truncate_text, jget
 using TgLogBot.Config: BotConfig, load_config, admin_chat_id
@@ -18,7 +19,7 @@ using TgLogBot.Agent:
     drain_wake!, run_agent_turn, restore_agent_state!, format_message_batch,
     build_timer_prompt, collect_image_paths
 
-export download_message_photo, process_update, run_bot, main
+export download_message_photo, download_message_sticker, process_update, run_bot, main
 
 mutable struct BotRuntime
     cfg::BotConfig
@@ -116,6 +117,86 @@ function download_message_photo(client::TelegramClient, cfg::BotConfig, msg)
     return dest
 end
 
+function _convert_webp_to_png(src::AbstractString, dest::AbstractString)
+    wand = ImageMagick.MagickWand()
+    ImageMagick.readimage(wand, String(src))
+    ImageMagick.resetiterator(wand)
+    blob = ImageMagick.getblob(wand, "PNG")
+    mkpath(dirname(dest))
+    write(dest, blob)
+    return dest
+end
+
+"""
+    download_message_sticker(client, cfg, msg)
+
+Download a static sticker (animated/video stickers are skipped) into
+`<photo_dir>/<chat_id>/<YYYYMMDD_HHMMSS>_<msgId>_sticker_<file_unique_id>.<ext>`.
+WebP stickers are converted to PNG so vision models can read them. Returns the
+saved path, or `nothing` when the message has no static sticker or it already
+exists.
+"""
+function download_message_sticker(client::TelegramClient, cfg::BotConfig, msg)
+    sticker = jget(msg, :sticker)
+    (sticker === nothing || sticker === missing) && return nothing
+    jget(sticker, :is_animated, false) === true && return nothing
+    jget(sticker, :is_video, false) === true && return nothing
+
+    file_id_raw = jget(sticker, :file_id)
+    (file_id_raw === nothing || file_id_raw === missing) && return nothing
+    file_id = String(file_id_raw)
+    isempty(file_id) && return nothing
+
+    file_path = get_file_path(client, file_id)
+
+    msgid = Int64(msg[:message_id])
+    chatid = Int64(msg[:chat][:id])
+    date_seconds = Int64(msg[:date])
+    stamp = Dates.format(Dates.unix2datetime(date_seconds), "yyyymmdd_HHMMSS")
+
+    ext = lowercase(splitext(file_path)[2])
+    isempty(ext) && (ext = ".webp")
+
+    unique_id_raw = jget(sticker, :file_unique_id)
+    base = (unique_id_raw === nothing || unique_id_raw === missing) ?
+        basename(file_path) : String(unique_id_raw)
+    safe = replace(base, r"[^A-Za-z0-9_.-]" => "_")
+    stem = splitext(safe)[1]
+    isempty(stem) && (stem = "sticker")
+
+    dir = joinpath(cfg.photo_dir, string(chatid))
+    if ext == ".webp"
+        final_dest = joinpath(dir, "$(stamp)_$(msgid)_sticker_$(stem).png")
+        if isfile(final_dest)
+            println("Sticker already downloaded: ", final_dest)
+            return nothing
+        end
+        raw_dest = joinpath(dir, "$(stamp)_$(msgid)_sticker_$(stem).webp")
+        try
+            if !isfile(raw_dest)
+                download_file(client, file_path, raw_dest)
+            end
+            _convert_webp_to_png(raw_dest, final_dest)
+            rm(raw_dest; force = true)
+            println("Downloaded sticker: ", final_dest)
+            return final_dest
+        catch e
+            e isa InterruptException && rethrow()
+            println("Error converting sticker (keeping raw WebP): ", sprint(showerror, e))
+            return isfile(raw_dest) ? raw_dest : nothing
+        end
+    else
+        dest = joinpath(dir, "$(stamp)_$(msgid)_sticker_$(stem)$(ext)")
+        if isfile(dest)
+            println("Sticker already downloaded: ", dest)
+            return nothing
+        end
+        download_file(client, file_path, dest)
+        println("Downloaded sticker: ", dest)
+        return dest
+    end
+end
+
 function handle_message(db, client::TelegramClient, cfg::BotConfig, msg)
     dm = try
         to_database_message(msg)
@@ -145,6 +226,15 @@ function handle_message(db, client::TelegramClient, cfg::BotConfig, msg)
         catch e
             e isa InterruptException && rethrow()
             println("Error downloading photo: ", sprint(showerror, e))
+        end
+    end
+
+    if cfg.download_stickers
+        try
+            download_message_sticker(client, cfg, msg)
+        catch e
+            e isa InterruptException && rethrow()
+            println("Error downloading sticker: ", sprint(showerror, e))
         end
     end
     return true
@@ -337,12 +427,12 @@ function process_update(db, client::TelegramClient, cfg::BotConfig, update;
 end
 
 """
-    run_bot(config_path = "config.ini")
+    run_bot(config_path = "config.toml")
 
 Load config, initialize the SQLite database, start agent workers if enabled,
 and run the long-polling loop.
 """
-function run_bot(config_path::AbstractString = "config.ini")
+function run_bot(config_path::AbstractString = "config.toml")
     println("LOG BOT STARTING...")
     cfg = load_config(config_path)
     runtime::Union{BotRuntime,Nothing} = nothing
@@ -351,7 +441,7 @@ function run_bot(config_path::AbstractString = "config.ini")
     try
         initialize_db(db)
         client = TelegramClient(cfg.token, cfg.api_base)
-        cfg.download_photos && mkpath(cfg.photo_dir)
+        (cfg.download_photos || cfg.download_stickers) && mkpath(cfg.photo_dir)
         admin = admin_chat_id(cfg)
         println("Admin notification target: ", admin === nothing ? "<none>" : admin)
 
@@ -397,10 +487,10 @@ end
 
 function main(args::AbstractVector{<:AbstractString} = ARGS)
     if !isempty(args) && args[1] in ("-h", "--help")
-        println("Usage: julia --project=. tg-log-bot.jl [config.ini]")
+        println("Usage: julia --project=. tg-log-bot.jl [config.toml]")
         return
     end
-    config_path = isempty(args) ? "config.ini" : String(args[1])
+    config_path = isempty(args) ? "config.toml" : String(args[1])
     run_bot(config_path)
     return
 end

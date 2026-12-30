@@ -1,4 +1,4 @@
-config.ini
+config.toml
 photos/
 sessions/
 log.db

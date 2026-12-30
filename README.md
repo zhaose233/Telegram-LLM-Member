@@ -1,21 +1,21 @@
 # tg-log-bot (Julia)
 
 Julia Telegram bot that logs every incoming message into SQLite, downloads
-photos, and can optionally act as an AI group member backed by a local
-OpenAI-compatible LLM (for example llama.cpp `llama-server`).
+photos and static stickers, and can optionally act as an AI group member backed
+by a local OpenAI-compatible LLM (for example llama.cpp `llama-server`).
 
 The project is organized as explicit submodules under `src/`:
 
 | Module | File | Responsibility |
 | --- | --- | --- |
 | `Utils` | `src/utils.jl` | Small JSON/text helpers |
-| `Config` | `src/config.jl` | `config.ini` parsing and validation |
+| `Config` | `src/config.jl` | TOML configuration parsing and validation |
 | `Database` | `src/database.jl` | SQLite messages and notes storage |
 | `Telegram` | `src/telegram.jl` | Telegram Bot API client |
 | `Sessions` | `src/session_manager.jl` | JSONL session tree, state snapshots, and compaction |
 | `LLM` | `src/llm.jl` | PromptingTools client wrapper for the local LLM |
 | `Agent` | `src/agent.jl` | Agent state, tools, tool-call loop, and vision attachment |
-| `Bot` | `src/bot.jl` | Polling loop, logging, and per-chat agent workers |
+| `Bot` | `src/bot.jl` | Polling loop, logging, sticker processing, and agent workers |
 
 `src/TgLogBot.jl` only wires these modules together and exports the public API.
 
@@ -23,8 +23,9 @@ The project is organized as explicit submodules under `src/`:
 
 - Julia 1.10+ (tested with 1.13)
 - Packages declared in `Project.toml` / `Manifest.toml`:
-  `HTTP`, `JSON3`, `SQLite`, `DBInterface`, `PromptingTools`, `UUIDs`, `Dates`.
-  To reinstall them from scratch:
+  `HTTP`, `JSON3`, `SQLite`, `DBInterface`, `PromptingTools`, `UUIDs`, `Dates`,
+  `TOML` (stdlib), and `ImageMagick` (used to convert static WebP stickers to
+  PNG for vision models). To reinstall them from scratch:
 
   ```sh
   julia --project=. -e 'using Pkg; Pkg.instantiate()'
@@ -32,55 +33,63 @@ The project is organized as explicit submodules under `src/`:
 
 ## Configuration
 
-All settings live in `config.ini`. Copy `config.ini.example` to `config.ini`
-and edit it:
+All settings live in `config.toml`. Copy `config.toml.example` to
+`config.toml` and edit it:
 
-```ini
-[Bot]
-Token = YOURTOKEN
-Admin = username
-AdminId = 123456789
-Database = log.db
-ApiBase = https://api.telegram.org
-DownloadPhotos = true
-PhotoDir = photos
-PollTimeout = 30
+```toml
+[bot]
+token = "YOURTOKEN"
+admin = "username"
+admin_id = 123456789
+database = "log.db"
+api_base = "https://api.telegram.org"
+download_photos = true
+download_stickers = true
+photo_dir = "photos"
+poll_timeout = 30
 
-[Agent]
-Enabled = true
-# Comma-separated chat ids to monitor. Empty means all groups/supergroups.
-ChatIds =
-SystemPrompt = You are a long-lived member of this Telegram group chat...
-MaxSteps = 8
-DefaultSleepMinutes = 15
-MaxBatchMessages = 20
-MaxImagesPerTurn = 4
-SessionsDir = sessions
+[agent]
+enabled = true
+chat_ids = []
+thought_chat_id = ""
+system_prompt = """
+You are a long-lived member of this Telegram group chat...
+"""
+max_steps = 8
+default_sleep_minutes = 15
+max_batch_messages = 20
+max_images_per_turn = 4
+sessions_dir = "sessions"
 
-[LLM]
-BaseUrl = http://127.0.0.1:8080/v1
-Model = local-model
-ApiKey = not-needed
-Timeout = 120
-ContextWindow = 8192
-ReserveTokens = 2048
-KeepRecentTokens = 1800
-Temperature = 0.7
-MaxTokens = 1024
+[llm]
+base_url = "http://127.0.0.1:8080/v1"
+model = "local-model"
+api_key = "not-needed"
+timeout = 120
+context_window = 8192
+reserve_tokens = 2048
+keep_recent_tokens = 1800
+temperature = 0.7
+max_tokens = 1024
 ```
 
-- `AdminId` (preferred) or `Admin` (`@username` / username / numeric chat id)
+- `admin_id` (preferred) or `admin` (`@username` / username / numeric chat id)
   receives database/agent error notifications.
-- `[Agent] Enabled = false` keeps the bot in logging-only mode.
-- `ChatIds` restricts the agent to specific chats; when empty, all
+- `download_stickers = false` disables downloading static stickers. Animated and
+  video stickers are never downloaded for viewing; they are still logged.
+- `[agent] enabled = false` keeps the bot in logging-only mode.
+- `chat_ids` restricts the agent to specific chats; when empty, all
   groups/supergroups are monitored. Messages are always logged regardless.
-- `MaxImagesPerTurn` limits how many downloaded photos are attached to one
-  agent turn; set it to `0` to disable vision attachments.
-- `SessionsDir` stores one append-only JSONL session per chat.
-- `ContextWindow`, `ReserveTokens`, and `KeepRecentTokens` control automatic
-  session compaction (`ReserveTokens + KeepRecentTokens` must be smaller than
-  `ContextWindow`).
-- `SystemPrompt` can be a long line or use indented continuation lines.
+- `thought_chat_id` is the fixed channel/chat for the `send_thought` tool. It
+  accepts a numeric chat id or `"@username"`; leave empty to disable the tool.
+- `max_images_per_turn` limits how many downloaded photos/static stickers are
+  attached to one agent turn; set it to `0` to disable vision attachments.
+- `sessions_dir` stores one append-only JSONL session per chat.
+- `context_window`, `reserve_tokens`, and `keep_recent_tokens` control automatic
+  session compaction (`reserve_tokens + keep_recent_tokens` must be smaller than
+  `context_window`).
+- `system_prompt` is a normal TOML string, so multiline prompts work naturally
+  with `"""..."""`.
 
 ## Running
 
@@ -94,8 +103,8 @@ llama-server -m model.gguf --mmproj mmproj.gguf --jinja --port 8080
 Then run the bot:
 
 ```sh
-julia --project=. tg-log-bot.jl           # uses ./config.ini
-julia --project=. tg-log-bot.jl other.ini # or a custom config path
+julia --project=. tg-log-bot.jl           # uses ./config.toml
+julia --project=. tg-log-bot.jl other.toml # or a custom config path
 ```
 
 Or run the executable script from the repository root:
@@ -118,24 +127,28 @@ JSON.
 
 An additional `notes(topic, content, updated_at)` table stores agent notes.
 
-## Photo downloads and vision
+## Photo and sticker downloads / vision
 
 For every new message containing a photo, the bot calls `getFile` for the
-largest photo size and downloads it from the Telegram file API. Files are
-saved as:
+largest photo size and downloads it from the Telegram file API. Static stickers
+are downloaded too (animated/video stickers are skipped because they are only
+logged). Files are saved under `<photo_dir>/<chat_id>/`:
 
 ```
-<PhotoDir>/<chat_id>/<YYYYMMDD_HHMMSS>_<msgId>_<file_unique_id>.<ext>
+<YYYYMMDD_HHMMSS>_<msgId>_<file_unique_id>.<ext>           # photos
+<YYYYMMDD_HHMMSS>_<msgId>_sticker_<file_unique_id>.png     # static stickers
 ```
 
-If the destination file already exists, the download is skipped. Photo download
-failures are logged and never prevent the message from being stored in SQLite.
+Static WebP stickers are converted to PNG with ImageMagick so multimodal
+models can read them. If the destination file already exists, the download is
+skipped. Download failures are logged and never prevent the message from being
+stored in SQLite.
 
-When the agent processes a batch of new messages, downloaded photos for those
-messages are attached to the prompt as local images (`UserMessageWithImages`),
-so multimodal llama.cpp models can see them. Image paths are also stored as
-metadata in the session, so later turns can re-attach images that are still on
-disk.
+When the agent processes a batch of new messages, downloaded photos and static
+sticker images for those messages are attached to the prompt as local images
+(`UserMessageWithImages`), so multimodal llama.cpp models can see them. Image
+paths are also stored as metadata in the session, so later turns can re-attach
+images that are still on disk.
 
 ## Agent behaviour
 
@@ -145,9 +158,13 @@ disk.
 - New messages are logged first, then wake the chat worker. The worker sends
   unread messages to the model with tools for notes, chat history search,
   reading messages around a specific message id (`get_messages_around`), web
-  fetching, replying, emoji reactions, and `finish_and_sleep`.
-- Sessions are append-only JSONL trees under `SessionsDir`; older context is
-  summarized with the same local model when it approaches `ContextWindow`.
+  fetching, replying, emoji reactions, sending stickers (`send_sticker`), posting
+  thoughts to the fixed `thought_chat_id` channel (`send_thought`), and
+  `finish_and_sleep`.
+- `send_sticker` can send a Telegram sticker file id directly or resend the
+  sticker from a logged message via `from_msg_id`.
+- Sessions are append-only JSONL trees under `sessions_dir`; older context is
+  summarized with the same local model when it approaches `context_window`.
 - **Stale reply guard:** `reply_message` checks by default whether any newer
   message was logged after the current turn started. If so, it does not send
   the reply, reports the situation to the model, and the worker immediately

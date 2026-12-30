@@ -9,7 +9,7 @@ using TgLogBot.Utils: jget, as_string, as_int, best_photo
 
 export DatabaseMessage, initialize_db, insert_message, to_database_message,
        save_note, read_notes, search_history, fetch_messages_after,
-       fetch_messages_around, max_message_id
+       fetch_messages_around, max_message_id, message_sticker_id
 
 struct DatabaseMessage
     msgId::Int64
@@ -300,6 +300,26 @@ function max_message_id(db, chat_id::Integer)
         return Int64(value)
     end
     return Int64(0)
+end
+
+"""
+    message_sticker_id(db, chat_id, msg_id)
+
+Return the stored Telegram sticker file id for a specific logged message, or
+`nothing` when that message has no sticker.
+"""
+function message_sticker_id(db, chat_id::Integer, msg_id::Integer)
+    for row in DBInterface.execute(
+        db,
+        "SELECT StickerId FROM messages " *
+        "WHERE ChatId = ? AND msgId = ? AND StickerId IS NOT NULL AND StickerId != '' " *
+        "ORDER BY id DESC LIMIT 1",
+        (Int64(chat_id), Int64(msg_id)),
+    )
+        value = row[:StickerId]
+        return (value === missing || value === nothing) ? nothing : String(value)
+    end
+    return nothing
 end
 
 """

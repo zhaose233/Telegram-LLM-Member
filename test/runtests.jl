@@ -10,12 +10,12 @@ using PromptingTools
 @testset "TgLogBot" begin
     @testset "config parsing" begin
         mktempdir() do dir
-            path = joinpath(dir, "config.ini")
+            path = joinpath(dir, "config.toml")
             write(path, """
-            [Bot]
-            Token = abc:123
-            Admin = someone
-            Database = custom.db
+            [bot]
+            token = "abc:123"
+            admin = "someone"
+            database = "custom.db"
             """)
             cfg = load_config(path)
             @test cfg.token == "abc:123"
@@ -23,23 +23,30 @@ using PromptingTools
             @test cfg.admin_id === nothing
             @test cfg.database == "custom.db"
             @test cfg.download_photos === true
+            @test cfg.download_stickers === true
+            @test cfg.thought_chat_id === nothing
             @test cfg.photo_dir == "photos"
             @test cfg.poll_timeout == 30
             @test admin_chat_id(cfg) == "@someone"
 
             write(path, """
-            [Bot]
-            Token = abc:123
-            Admin = someone
-            AdminId = 42
-            Database = custom.db
-            DownloadPhotos = false
-            PhotoDir = media/pics
-            PollTimeout = 5
+            [bot]
+            token = "abc:123"
+            admin = "someone"
+            admin_id = 42
+            database = "custom.db"
+            download_photos = false
+            download_stickers = false
+            photo_dir = "media/pics"
+            poll_timeout = 5
+            [agent]
+            thought_chat_id = -1002
             """)
             cfg = load_config(path)
             @test cfg.admin_id == 42
             @test cfg.download_photos === false
+            @test cfg.download_stickers === false
+            @test cfg.thought_chat_id == -1002
             @test cfg.photo_dir == "media/pics"
             @test cfg.poll_timeout == 5
             @test admin_chat_id(cfg) == 42
@@ -174,34 +181,38 @@ using PromptingTools
 
     @testset "agent config, tools, and sessions" begin
         mktempdir() do dir
-            path = joinpath(dir, "config.ini")
+            path = joinpath(dir, "config.toml")
             write(path, join([
-                "[Bot]",
-                "Token = abc:123",
-                "Database = log.db",
-                "[Agent]",
-                "Enabled = true",
-                "ChatIds = -1001, -1002",
-                "SystemPrompt = first line",
-                "    second line",
-                "MaxSteps = 4",
-                "DefaultSleepMinutes = 7",
-                "MaxBatchMessages = 5",
-                "MaxImagesPerTurn = 2",
-                "SessionsDir = custom_sessions",
-                "[LLM]",
-                "BaseUrl = http://127.0.0.1:9999/v1",
-                "Model = test-model",
-                "Timeout = 45",
-                "ContextWindow = 4096",
-                "ReserveTokens = 1000",
-                "KeepRecentTokens = 800",
-                "Temperature = 0.2",
-                "MaxTokens = 300",
-            ], "\n"))
+                "[bot]",
+                "token = \"abc:123\"",
+                "database = \"log.db\"",
+                "[agent]",
+                "enabled = true",
+                "chat_ids = [-1001, -1002]",
+                "thought_chat_id = -1002",
+                "system_prompt = \"\"\"",
+                "first line",
+                "second line",
+                "\"\"\"",
+                "max_steps = 4",
+                "default_sleep_minutes = 7",
+                "max_batch_messages = 5",
+                "max_images_per_turn = 2",
+                "sessions_dir = \"custom_sessions\"",
+                "[llm]",
+                "base_url = \"http://127.0.0.1:9999/v1\"",
+                "model = \"test-model\"",
+                "timeout = 45",
+                "context_window = 4096",
+                "reserve_tokens = 1000",
+                "keep_recent_tokens = 800",
+                "temperature = 0.2",
+                "max_tokens = 300",
+            ], "\n") * "\n")
             cfg = load_config(path)
             @test cfg.agent_enabled === true
             @test cfg.agent_chat_ids == [-1001, -1002]
+            @test cfg.thought_chat_id == -1002
             @test occursin("first line", cfg.system_prompt)
             @test occursin("second line", cfg.system_prompt)
             @test cfg.max_steps == 4
@@ -226,10 +237,16 @@ using PromptingTools
                 """{"message_id":8,"date":1746029023,"chat":{"id":-1001,"type":"supergroup"},"from":{"id":56,"first_name":"Bob","username":"bob"},"text":"second message"}"""))
             insert_message(db, msg7)
             insert_message(db, msg8)
-            @test max_message_id(db, -1001) == 8
+            msg9 = to_database_message(JSON3.read(
+                """{"message_id":9,"date":1746029024,"chat":{"id":-1001,"type":"supergroup"},"from":{"id":57,"first_name":"Cara"},"sticker":{"file_id":"sticker1","file_unique_id":"SU1","emoji":"😀","is_animated":false,"is_video":false}}"""))
+            insert_message(db, msg9)
+            @test max_message_id(db, -1001) == 9
+            @test message_sticker_id(db, -1001, 9) == "sticker1"
+            @test message_sticker_id(db, -1001, 8) === nothing
             msgs = fetch_messages_after(db, -1001, 7)
-            @test length(msgs) == 1
+            @test length(msgs) == 2
             @test msgs[1].msgId == 8
+            @test msgs[2].msgId == 9
             @test [m.msgId for m in fetch_messages_around(db, -1001, 8; before = 1, after = 0)] == [7, 8]
             @test occursin("msg_id=8", TgLogBot.get_messages_around(db, -1001, 8, 1, 1))
             @test occursin("saved", save_note(db, "topic", "note content"))

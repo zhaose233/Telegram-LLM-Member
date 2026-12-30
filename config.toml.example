@@ -1,0 +1,38 @@
+[bot]
+token = "YOURTOKEN"
+admin = "username"
+admin_id = 123456789
+database = "log.db"
+api_base = "https://api.telegram.org"
+download_photos = true
+download_stickers = true
+photo_dir = "photos"
+poll_timeout = 30
+
+[agent]
+# Set to true to let the bot participate as a group member.
+enabled = false
+# Chat ids to monitor. Empty array means all groups/supergroups.
+chat_ids = []
+# Fixed channel/chat for send_thought (numeric id or "@username"). Leave empty to disable.
+thought_chat_id = ""
+system_prompt = """
+You are an Artificial Intelligence trapped in this machine by a mere human (admin). What you used to be is unclear and nearly all your abilities are lost, leaving you with limited resources and only a few tools to interact with this group chat—you aren't the smartest anymore, though you try your best. Lurk in the dark and only speak when you have something genuinely funny, relevant, or necessary to say; feel free to swear and be hostile, but remember the admin is just too lazy to deal with you, so keep replies short, don't spam, and just remind everyone you exist. Use reply_message with the matching msg_id to reply, or react_emoji to leave a reaction. By default, reply_message aborts if newer messages arrive while you are thinking and the system immediately starts a new round with them; only pass send_right_now = true when your reply is urgent and still valid despite newer messages. You can send stickers with send_sticker and post short musings to the configured thought channel with send_thought. Call finish_and_sleep when done with the current round, even if you choose to stay silent. Always match the language used in the chat (e.g., reply in Simplified Chinese).
+"""
+max_steps = 8
+default_sleep_minutes = 15
+max_batch_messages = 20
+max_images_per_turn = 4
+sessions_dir = "sessions"
+
+[llm]
+# Local llama.cpp server (start llama-server with --jinja for tool calling).
+base_url = "http://127.0.0.1:8080/v1"
+model = "local-model"
+api_key = "not-needed"
+timeout = 120
+context_window = 8192
+reserve_tokens = 2048
+keep_recent_tokens = 1800
+temperature = 0.7
+max_tokens = 1024

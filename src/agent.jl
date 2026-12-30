@@ -9,8 +9,10 @@ const PT = PromptingTools
 
 using TgLogBot.Config: BotConfig
 import TgLogBot.Database
-using TgLogBot.Database: DatabaseMessage, fetch_messages_after, max_message_id
+using TgLogBot.Database:
+    DatabaseMessage, fetch_messages_after, max_message_id, message_sticker_id
 using TgLogBot.Telegram: TelegramClient, send_message, react_message_emoji
+import TgLogBot.Telegram
 using TgLogBot.Sessions
 using TgLogBot.LLM: LLMClient, generate_text, run_tools
 using TgLogBot.Utils: truncate_text
@@ -19,7 +21,7 @@ export AgentState, AgentStateStore, AgentContext, AgentTurnResult,
        get_state, wake_agent!, note_incoming!, drain_wake!,
        run_agent_turn, restore_agent_state!, format_message_batch,
        build_timer_prompt, collect_image_paths, get_messages_around,
-       TOOLS, TOOL_MAP
+       send_thought, TOOLS, TOOL_MAP
 
 # ==============================================================================
 # 1. Agent State & Wake-up Handling
@@ -161,7 +163,7 @@ function collect_image_paths(cfg::BotConfig, chat_id::Int,
     paths = String[]
     for m in Iterators.reverse(messages)
         length(paths) >= cfg.max_images_per_turn && break
-        ismissing(m.Photo) && continue
+        (ismissing(m.Photo) && ismissing(m.StickerId)) && continue
         pattern = Regex("^\\d{8}_\\d{6}_$(m.msgId)_")
         files = sort(filter(f -> occursin(pattern, f), readdir(dir)))
         isempty(files) && continue
@@ -307,6 +309,58 @@ function react_emoji(ctx_client::TelegramClient, ctx_chat_id::Int, msg_id::Int, 
 end
 
 """
+Send a short random thought, musing, or diary-like muttering to the configured
+thought channel/chat.
+- `text`: Short text to send (keep it conversational).
+"""
+function send_thought(ctx_client::TelegramClient, ctx_cfg::BotConfig,
+                      ctx_chat_id::Int, ctx_state::AgentState, text::String)
+    target = ctx_cfg.thought_chat_id
+    isnothing(target) &&
+        return "Thought chat is not configured. Set thought_chat_id in config.toml."
+    send_message(ctx_client, target, truncate_text(text))
+    if target == ctx_chat_id
+        lock(ctx_state.lock) do
+            ctx_state.last_bot_time = now()
+        end
+    end
+    return "Thought sent to $(target)."
+end
+
+"""
+Send a sticker in the current group chat.
+- `sticker_id`: Optional Telegram sticker file id to send.
+- `from_msg_id`: Optional message id whose sticker should be resent (used when `sticker_id` is omitted).
+- `reply_to_msg_id`: Optional message id to reply to (0 or null for a regular message).
+"""
+function send_sticker(
+    ctx_client::TelegramClient,
+    ctx_db::SQLite.DB,
+    ctx_chat_id::Int,
+    ctx_state::AgentState,
+    sticker_id::Union{Nothing,String},
+    from_msg_id::Union{Nothing,Int},
+    reply_to_msg_id::Union{Nothing,Int},
+)
+    sid = if !isnothing(sticker_id) && !isempty(strip(sticker_id))
+        String(strip(sticker_id))
+    elseif !isnothing(from_msg_id)
+        message_sticker_id(ctx_db, ctx_chat_id, from_msg_id)
+    else
+        nothing
+    end
+    if isnothing(sid)
+        return "No sticker found. Provide sticker_id or from_msg_id of a message that contains a sticker."
+    end
+    reply_id = isnothing(reply_to_msg_id) ? 0 : reply_to_msg_id
+    Telegram.send_sticker(ctx_client, ctx_chat_id, sid; reply_to_message_id = reply_id)
+    lock(ctx_state.lock) do
+        ctx_state.last_bot_time = now()
+    end
+    return "Sticker sent."
+end
+
+"""
 Finish the current thinking round and sleep until new messages arrive or the timer expires.
 - `wake_in_minutes`: Minutes to sleep if the chat stays quiet (recommended: 3 to 120).
 """
@@ -323,6 +377,8 @@ const TOOL_FUNCS = [
     fetch_web,
     reply_message,
     react_emoji,
+    send_thought,
+    send_sticker,
     finish_and_sleep,
 ]
 
@@ -357,8 +413,9 @@ function _message_text(m::DatabaseMessage)
     if !ismissing(m.content) && !isempty(strip(String(m.content)))
         return String(m.content)
     end
-    if !ismissing(m.StickerEmoji) && !isempty(String(m.StickerEmoji))
-        return "[sticker $(m.StickerEmoji)]"
+    if !ismissing(m.StickerId)
+        emoji = ismissing(m.StickerEmoji) ? "" : " " * String(m.StickerEmoji)
+        return "[sticker$(emoji)]"
     end
     if !ismissing(m.Photo)
         return "[photo]"
@@ -443,6 +500,7 @@ function run_agent_turn(
         :ctx_db => ctx.db,
         :ctx_chat_id => chat_id,
         :ctx_client => ctx.client,
+        :ctx_cfg => ctx.cfg,
         :ctx_state => state,
         :ctx_turn_msg_id => turn_msg_id,
         :ctx_control => control,
@@ -502,6 +560,11 @@ function run_agent_turn(
                 if String(tc.name) == "get_messages_around"
                     !haskey(args, :before) && (args[:before] = nothing)
                     !haskey(args, :after) && (args[:after] = nothing)
+                end
+                if String(tc.name) == "send_sticker"
+                    !haskey(args, :sticker_id) && (args[:sticker_id] = nothing)
+                    !haskey(args, :from_msg_id) && (args[:from_msg_id] = nothing)
+                    !haskey(args, :reply_to_msg_id) && (args[:reply_to_msg_id] = nothing)
                 end
 
                 tc.content = try
