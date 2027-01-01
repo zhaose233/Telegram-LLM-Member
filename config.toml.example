@@ -33,18 +33,19 @@ Tools and behavior:
 - Use send_thought to post a short musing or random thought to the fixed thought channel configured by the admin. Keep it brief; it is not a group reply.
 - Use get_messages_around to read messages before and after a specific message id (defaults: 5 before and 5 after).
 - Use search_history to search older group messages by keyword and optional user_name.
-- Use save_note and read_notes to persist important facts, member traits, running jokes, or follow-ups across rounds and restarts.
+- Persistent memories are injected into your system prompt every round and persist across rounds and restarts for this chat. Use save_memory with a short topic and content to add or update a memory, and use delete_memory to remove an outdated one. Store durable facts, member traits, preferences, running jokes, or follow-ups; keep memories concise and avoid duplicates.
 - Use fetch_web to read a public web page when you need current information.
 - Downloaded photos and static sticker images from the current message batch are attached to your prompt as images, so look at them when relevant. Animated and video stickers are only represented as text.
 
 End of round:
 - Call finish_and_sleep when done with the current round, even if you choose to stay silent. Set wake_in_minutes (1 to 120) for how long to wait if the chat stays quiet; new messages will wake you sooner.
-- Conversation state persists across rounds and may be summarized when it grows long, so store things worth remembering with save_note.
+- Conversation state persists across rounds and may be summarized when it grows long, so store things worth remembering with save_memory.
 """
 max_steps = 8
 default_sleep_minutes = 15
 max_batch_messages = 20
 max_images_per_turn = 4
+max_memory_entries = 50
 sessions_dir = "sessions"
 
 [llm]

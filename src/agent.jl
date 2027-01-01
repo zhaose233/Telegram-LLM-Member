@@ -10,8 +10,9 @@ const PT = PromptingTools
 using TgLogBot.Config: BotConfig
 import TgLogBot.Database
 using TgLogBot.Database:
-    DatabaseMessage, fetch_messages_after, max_message_id, message_sticker_id,
-    message_media_unique_id
+    DatabaseMessage, MemoryEntry, fetch_messages_after, max_message_id,
+    message_sticker_id, message_media_unique_id, list_memories,
+    save_memory_entry, delete_memory_entry
 using TgLogBot.Telegram: TelegramClient, send_message, react_message_emoji
 import TgLogBot.Telegram
 using TgLogBot.Sessions
@@ -21,8 +22,9 @@ using TgLogBot.Utils: truncate_text, safe_media_stem, find_media_file
 export AgentState, AgentStateStore, AgentContext, AgentTurnResult,
        get_state, wake_agent!, note_incoming!, drain_wake!,
        run_agent_turn, restore_agent_state!, format_message_batch,
-       build_timer_prompt, collect_image_paths, get_messages_around,
-       send_thought, TOOLS, TOOL_MAP
+       build_timer_prompt, build_system_prompt_with_memory,
+       collect_image_paths, get_messages_around, save_memory,
+       delete_memory, send_thought, TOOLS, TOOL_MAP
 
 # ==============================================================================
 # 1. Agent State & Wake-up Handling
@@ -187,20 +189,39 @@ end
 # ==============================================================================
 
 """
-Record or update an important group chat note, todo item, member trait, or event.
-- `topic`: Short title or keyword.
-- `content`: Note content (keep within 100 characters).
+Add or update a persistent memory for this chat. Memories are injected into
+the system prompt on every round, so keep them short, durable, and useful.
+- `topic`: Short unique key or title for this memory.
+- `content`: Concise fact, preference, member trait, running joke, or follow-up.
 """
-function save_note(ctx_db::SQLite.DB, topic::String, content::String)
-    return Database.save_note(ctx_db, topic, content)
+function save_memory(ctx_db::SQLite.DB, ctx_chat_id::Int, ctx_cfg::BotConfig,
+                      topic::String, content::String)
+    return save_memory_entry(
+        ctx_db, ctx_chat_id, topic, content;
+        max_entries = ctx_cfg.max_memory_entries,
+    )
 end
 
 """
-Search saved notes by keyword.
-- `keyword`: Title or keyword to search for; pass an empty string `""` to list the latest 8 notes.
+Delete a persistent memory for this chat by topic.
+- `topic`: Topic key of the memory to remove.
 """
-function read_notes(ctx_db::SQLite.DB, keyword::String)
-    return Database.read_notes(ctx_db, keyword)
+function delete_memory(ctx_db::SQLite.DB, ctx_chat_id::Int, topic::String)
+    return delete_memory_entry(ctx_db, ctx_chat_id, topic)
+end
+
+"""
+Build the effective system prompt by appending this chat's persistent memories.
+"""
+function build_system_prompt_with_memory(base_prompt::AbstractString,
+                                         memories::Vector{MemoryEntry})
+    isempty(memories) && return String(base_prompt)
+    lines = ["- [$(m.topic)] $(m.content)" for m in memories]
+    return String(base_prompt) *
+           "\n\n[Persistent Memory]\n" *
+           "These memories persist across rounds and restarts for this chat. " *
+           "Update them with save_memory and remove outdated ones with delete_memory.\n" *
+           join(lines, "\n")
 end
 
 """
@@ -377,8 +398,8 @@ function finish_and_sleep(wake_in_minutes::Int)
 end
 
 const TOOL_FUNCS = [
-    save_note,
-    read_notes,
+    save_memory,
+    delete_memory,
     search_history,
     get_messages_around,
     fetch_web,
@@ -518,21 +539,26 @@ function run_agent_turn(
 
     try
         for _ in 1:max_steps
+            # Memories are re-read each step so agent edits take effect immediately.
+            effective_prompt = build_system_prompt_with_memory(
+                system_prompt,
+                list_memories(ctx.db, chat_id),
+            )
             # Compact before inference if approaching the configured context limit.
             summarize = prompt -> begin
-                msg = generate_text(ctx.llm, prompt; system_prompt = system_prompt)
+                msg = generate_text(ctx.llm, prompt; system_prompt = effective_prompt)
                 isnothing(msg.content) ? "" : string(msg.content)
             end
             maybe_compact!(
                 sm,
-                system_prompt,
+                effective_prompt,
                 summarize;
                 context_window = ctx.cfg.context_window,
                 reserve_tokens = ctx.cfg.reserve_tokens,
                 keep_recent_tokens = ctx.cfg.keep_recent_tokens,
             )
 
-            conv = build_context(sm, system_prompt)
+            conv = build_context(sm, effective_prompt)
             conv_out = run_tools(ctx.llm, conv, TOOLS)
             last_msg = conv_out[end]
             append_message!(sm, last_msg)

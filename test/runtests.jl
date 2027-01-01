@@ -25,6 +25,7 @@ using PromptingTools
             @test cfg.download_photos === true
             @test cfg.download_stickers === true
             @test cfg.thought_chat_id === nothing
+            @test cfg.max_memory_entries == 50
             @test cfg.photo_dir == "photos"
             @test cfg.poll_timeout == 30
             @test admin_chat_id(cfg) == "@someone"
@@ -196,6 +197,7 @@ using PromptingTools
                 "default_sleep_minutes = 7",
                 "max_batch_messages = 5",
                 "max_images_per_turn = 2",
+                "max_memory_entries = 12",
                 "sessions_dir = \"custom_sessions\"",
                 "[llm]",
                 "base_url = \"http://127.0.0.1:9999/v1\"",
@@ -217,6 +219,7 @@ using PromptingTools
             @test cfg.default_sleep_minutes == 7
             @test cfg.max_batch_messages == 5
             @test cfg.max_images_per_turn == 2
+            @test cfg.max_memory_entries == 12
             @test cfg.sessions_dir == "custom_sessions"
             @test cfg.llm_base_url == "http://127.0.0.1:9999/v1"
             @test cfg.llm_model == "test-model"
@@ -247,8 +250,17 @@ using PromptingTools
             @test msgs[2].msgId == 9
             @test [m.msgId for m in fetch_messages_around(db, -1001, 8; before = 1, after = 0)] == [7, 8]
             @test occursin("msg_id=8", TgLogBot.get_messages_around(db, -1001, 8, 1, 1))
-            @test occursin("saved", save_note(db, "topic", "note content"))
-            @test occursin("note content", read_notes(db, "topic"))
+            @test occursin("Saved", TgLogBot.Agent.save_memory(db, -1001, cfg, "topic", "memory content"))
+            @test count_memories(db, -1001) == 1
+            @test occursin("memory content", join([m.content for m in list_memories(db, -1001)], "\n"))
+            @test occursin("Updated", TgLogBot.Agent.save_memory(db, -1001, cfg, "topic", "updated memory"))
+            @test list_memories(db, -1001)[1].content == "updated memory"
+            prompt_with_memory = build_system_prompt_with_memory("base prompt", list_memories(db, -1001))
+            @test occursin("base prompt", prompt_with_memory)
+            @test occursin("[Persistent Memory]", prompt_with_memory)
+            @test occursin("updated memory", prompt_with_memory)
+            @test occursin("Deleted", TgLogBot.Agent.delete_memory(db, -1001, "topic"))
+            @test isempty(list_memories(db, -1001))
             @test occursin("hello world", search_history(db, -1001, "hello"))
 
             state = TgLogBot.AgentState()

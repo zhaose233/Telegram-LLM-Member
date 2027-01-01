@@ -7,10 +7,17 @@ using SQLite
 
 using TgLogBot.Utils: jget, as_string, as_int, best_photo
 
-export DatabaseMessage, initialize_db, insert_message, to_database_message,
-       save_note, read_notes, search_history, fetch_messages_after,
-       fetch_messages_around, max_message_id, message_sticker_id,
-       message_media_unique_id
+export DatabaseMessage, MemoryEntry, initialize_db, insert_message,
+       to_database_message, list_memories, save_memory_entry,
+       delete_memory_entry, count_memories, search_history,
+       fetch_messages_after, fetch_messages_around, max_message_id,
+       message_sticker_id, message_media_unique_id
+
+struct MemoryEntry
+    topic::String
+    content::String
+    updated_at::String
+end
 
 struct DatabaseMessage
     msgId::Int64
@@ -57,13 +64,16 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 """
 
-const CREATE_TABLE_NOTES = """
-    CREATE TABLE IF NOT EXISTS notes (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        topic TEXT UNIQUE,
-        content TEXT,
-        updated_at TEXT
-    )
+const CREATE_TABLE_MEMORIES = """
+CREATE TABLE IF NOT EXISTS memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    topic TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(chat_id, topic)
+);
 """
 
 const INSERT_MESSAGE_SQL = """
@@ -78,7 +88,7 @@ INSERT INTO messages (
 function initialize_db(db)
     println("Initializing database...")
     DBInterface.execute(db, CREATE_TABLE_SQL)
-    DBInterface.execute(db, CREATE_TABLE_NOTES)
+    DBInterface.execute(db, CREATE_TABLE_MEMORIES)
     println("Database initialized.")
 end
 
@@ -352,41 +362,108 @@ function message_media_unique_id(m::DatabaseMessage)
 end
 
 """
-    save_note(db, topic, content)
+    list_memories(db, chat_id)
 
-Insert or update a note by topic.
+Return all persistent memory entries for `chat_id`, newest first.
 """
-function save_note(db, topic::AbstractString, content::AbstractString)
-    topic_clean = isempty(strip(topic)) ? "default" : String(topic)
-    DBInterface.execute(
+function list_memories(db, chat_id::Integer)
+    result = MemoryEntry[]
+    for row in DBInterface.execute(
         db,
-        """
-        INSERT INTO notes (topic, content, updated_at) VALUES (?, ?, ?)
-        ON CONFLICT(topic) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at
-        """,
-        (topic_clean, String(content), string(Dates.now())),
+        "SELECT topic, content, updated_at FROM memories " *
+        "WHERE chat_id = ? ORDER BY updated_at DESC, id DESC",
+        (Int64(chat_id),),
     )
-    return "Successfully saved note [$topic_clean]."
+        push!(result, MemoryEntry(
+            String(row[:topic]),
+            String(row[:content]),
+            String(row[:updated_at]),
+        ))
+    end
+    return result
 end
 
 """
-    read_notes(db, keyword)
+    count_memories(db, chat_id)
 
-Search saved notes by keyword, or list the latest notes when `keyword` is empty.
+Count persistent memory entries for `chat_id`.
 """
-function read_notes(db, keyword::AbstractString)
-    rows = isempty(keyword) ?
-        DBInterface.execute(
-            db,
-            "SELECT topic, content, updated_at FROM notes ORDER BY updated_at DESC LIMIT 8",
-        ) :
-        DBInterface.execute(
-            db,
-            "SELECT topic, content, updated_at FROM notes WHERE topic LIKE ? OR content LIKE ? LIMIT 8",
-            ("%$(keyword)%", "%$(keyword)%"),
-        )
-    res = ["[$(r.topic)] ($(first(string(r.updated_at), 10))): $(r.content)" for r in rows]
-    return isempty(res) ? "No matching notes found." : join(res, "\n")
+function count_memories(db, chat_id::Integer)
+    count = 0
+    for _ in DBInterface.execute(
+        db,
+        "SELECT id FROM memories WHERE chat_id = ?",
+        (Int64(chat_id),),
+    )
+        count += 1
+    end
+    return count
+end
+
+"""
+    save_memory_entry(db, chat_id, topic, content; max_entries=50)
+
+Insert or update a persistent memory entry for a chat. Returns a status string.
+"""
+function save_memory_entry(db, chat_id::Integer, topic::AbstractString,
+                           content::AbstractString; max_entries::Integer = 50)
+    topic_clean = String(strip(topic))
+    content_clean = String(strip(content))
+    isempty(topic_clean) && error("Memory topic cannot be empty")
+    isempty(content_clean) && error("Memory content cannot be empty")
+
+    exists = false
+    for _ in DBInterface.execute(
+        db,
+        "SELECT id FROM memories WHERE chat_id = ? AND topic = ? LIMIT 1",
+        (Int64(chat_id), topic_clean),
+    )
+        exists = true
+        break
+    end
+    if !exists && count_memories(db, chat_id) >= max_entries
+        return "Memory limit reached ($max_entries entries). Delete an old memory first."
+    end
+
+    now = string(Dates.now())
+    DBInterface.execute(
+        db,
+        """
+        INSERT INTO memories (chat_id, topic, content, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(chat_id, topic) DO UPDATE SET
+            content = excluded.content,
+            updated_at = excluded.updated_at
+        """,
+        (Int64(chat_id), topic_clean, content_clean, now, now),
+    )
+    return exists ? "Updated memory [$topic_clean]." : "Saved memory [$topic_clean]."
+end
+
+"""
+    delete_memory_entry(db, chat_id, topic)
+
+Delete a persistent memory entry by topic. Returns a status string.
+"""
+function delete_memory_entry(db, chat_id::Integer, topic::AbstractString)
+    topic_clean = String(strip(topic))
+    isempty(topic_clean) && return "Memory topic cannot be empty."
+    exists = false
+    for _ in DBInterface.execute(
+        db,
+        "SELECT id FROM memories WHERE chat_id = ? AND topic = ? LIMIT 1",
+        (Int64(chat_id), topic_clean),
+    )
+        exists = true
+        break
+    end
+    exists || return "No memory found with topic [$topic_clean]."
+    DBInterface.execute(
+        db,
+        "DELETE FROM memories WHERE chat_id = ? AND topic = ?",
+        (Int64(chat_id), topic_clean),
+    )
+    return "Deleted memory [$topic_clean]."
 end
 
 """

@@ -10,7 +10,7 @@ The project is organized as explicit submodules under `src/`:
 | --- | --- | --- |
 | `Utils` | `src/utils.jl` | Small JSON/text helpers |
 | `Config` | `src/config.jl` | TOML configuration parsing and validation |
-| `Database` | `src/database.jl` | SQLite messages and notes storage |
+| `Database` | `src/database.jl` | SQLite messages and persistent memories storage |
 | `Telegram` | `src/telegram.jl` | Telegram Bot API client |
 | `Sessions` | `src/session_manager.jl` | JSONL session tree, state snapshots, and compaction |
 | `LLM` | `src/llm.jl` | PromptingTools client wrapper for the local LLM |
@@ -59,6 +59,7 @@ max_steps = 8
 default_sleep_minutes = 15
 max_batch_messages = 20
 max_images_per_turn = 4
+max_memory_entries = 50
 sessions_dir = "sessions"
 
 [llm]
@@ -84,6 +85,8 @@ max_tokens = 1024
   accepts a numeric chat id or `"@username"`; leave empty to disable the tool.
 - `max_images_per_turn` limits how many downloaded photos/static stickers are
   attached to one agent turn; set it to `0` to disable vision attachments.
+- `max_memory_entries` limits how many persistent memory entries each chat can
+  store. Memories are injected into the system prompt on every round.
 - `sessions_dir` stores one append-only JSONL session per chat.
 - `context_window`, `reserve_tokens`, and `keep_recent_tokens` control automatic
   session compaction (`reserve_tokens + keep_recent_tokens` must be smaller than
@@ -127,7 +130,10 @@ content, StickerId, StickerEmoji, Photo, Video, Others)`
 `Photo` and `Video` store Telegram `file_id`s; `Others` stores the raw message
 JSON.
 
-An additional `notes(topic, content, updated_at)` table stores agent notes.
+An additional `memories(id, chat_id, topic, content, created_at, updated_at)`
+table stores persistent group memories per chat. Every agent round injects the
+chat's memories into the effective system prompt, and the agent can update or
+delete them with `save_memory` and `delete_memory`.
 
 ## Photo and sticker downloads / vision
 
@@ -173,7 +179,9 @@ images that are still on disk.
   - `send_thought` posts a short musing to the fixed `thought_chat_id` channel.
   - `get_messages_around` reads messages before and after a specific message id.
   - `search_history` searches logged messages by keyword and optional username.
-  - `save_note` / `read_notes` persist important facts in the `notes` table.
+  - `save_memory` / `delete_memory` manage persistent memories; memories are
+    automatically injected into the system prompt every round and survive
+    restarts.
   - `fetch_web` fetches and extracts text from a public web page.
   - `finish_and_sleep` ends the current round and sets the idle wake timer.
 - Sessions are append-only JSONL trees under `sessions_dir`; older context is
