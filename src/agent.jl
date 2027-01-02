@@ -561,8 +561,18 @@ function run_agent_turn(
             conv = build_context(sm, effective_prompt)
             conv_out = run_tools(ctx.llm, conv, TOOLS)
             last_msg = conv_out[end]
-            append_message!(sm, last_msg)
 
+            # PromptingTools returns AIToolRequest even for plain assistant text
+            # with no tool calls. Treat that as a final assistant reply; appending
+            # it and continuing would send a request ending with an assistant
+            # message, which llama.cpp rejects ("2 or more assistant messages").
+            if last_msg isa PT.AIToolRequest && isempty(last_msg.tool_calls)
+                text = isnothing(last_msg.content) ? "" : string(last_msg.content)
+                append_message!(sm, PT.AIMessage(; content = text))
+                break
+            end
+
+            append_message!(sm, last_msg)
             !(last_msg isa PT.AIToolRequest) && break
 
             should_sleep = false
