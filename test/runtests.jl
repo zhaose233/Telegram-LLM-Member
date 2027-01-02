@@ -279,6 +279,14 @@ using PromptingTools
             @test restore_state(sm)["last_seen_msg_id"] == 8
             @test length(build_context(sm, "system")) == 3
 
+            sm_bad = open_session(-1003; dir = sessions_dir)
+            append_message!(sm_bad, PromptingTools.UserMessage("hello"))
+            append_message!(sm_bad, PromptingTools.AIToolRequest(; content = "broken", tool_calls = PromptingTools.ToolMessage[]))
+            append_message!(sm_bad, PromptingTools.AIToolRequest(; content = "broken again", tool_calls = PromptingTools.ToolMessage[]))
+            bad_ctx = build_context(sm_bad, "system")
+            @test length(bad_ctx) == 2
+            @test bad_ctx[end] isa PromptingTools.UserMessage
+
             sm_compact = open_session(-1002; dir = sessions_dir)
             for i in 1:12
                 append_message!(sm_compact, PromptingTools.UserMessage("u"^400))

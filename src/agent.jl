@@ -567,8 +567,10 @@ function run_agent_turn(
             # it and continuing would send a request ending with an assistant
             # message, which llama.cpp rejects ("2 or more assistant messages").
             if last_msg isa PT.AIToolRequest && isempty(last_msg.tool_calls)
-                text = isnothing(last_msg.content) ? "" : string(last_msg.content)
-                append_message!(sm, PT.AIMessage(; content = text))
+                # The model produced plain text or a broken tool call without
+                # any tool_calls. Do not persist this malformed assistant
+                # output into the session; it would pollute future context.
+                println("Skipping malformed assistant response with no tool calls.")
                 break
             end
 

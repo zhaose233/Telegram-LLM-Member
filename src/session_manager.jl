@@ -350,6 +350,12 @@ function build_context(sm::SessionManager, system_prompt::AbstractString)::Vecto
         entry = branch[i]
         get(entry, "type", "") == "message" || continue
         raw = entry["message"]
+        # Ignore malformed assistant entries from old sessions (for example an
+        # empty tool request written before this was filtered out).
+        if get(raw, "kind", "") == "tool_request" &&
+           isempty(get(raw, "tool_calls", Any[]))
+            continue
+        end
         msg = deserialize_message(raw)
         # Re-attach downloaded photos to the user turn that referenced them.
         if msg isa PT.UserMessage && haskey(raw, "images")
@@ -368,6 +374,12 @@ function build_context(sm::SessionManager, system_prompt::AbstractString)::Vecto
         end
         # Defensive guard: never start replay with an orphaned ToolMessage.
         if length(conv) == 1 && msg isa PT.ToolMessage
+            continue
+        end
+        # Skip consecutive assistant messages left by older corrupted sessions.
+        prev = length(conv) > 1 ? conv[end] : nothing
+        if (msg isa PT.AIMessage || msg isa PT.AIToolRequest) &&
+           (prev isa PT.AIMessage || prev isa PT.AIToolRequest)
             continue
         end
         push!(conv, msg)
@@ -398,9 +410,11 @@ end
 
 function _is_safe_cut_point(entry::Dict{String,Any})::Bool
     get(entry, "type", "") == "message" || return false
-    kind = String(entry["message"]["kind"])
+    msg = entry["message"]
+    kind = String(msg["kind"])
     # Never cut at `tool_result` (which would orphan it from its `tool_request`).
-    return kind == "user" || kind == "ai" || kind == "tool_request"
+    kind == "tool_request" && return !isempty(get(msg, "tool_calls", Any[]))
+    return kind == "user" || kind == "ai"
 end
 
 function _format_entry_for_summary(entry::Dict{String,Any})::String
@@ -412,7 +426,9 @@ function _format_entry_for_summary(entry::Dict{String,Any})::String
     elseif kind == "ai"
         return "Assistant: " * String(get(m, "content", ""))
     elseif kind == "tool_request"
-        calls = join(["$(tc["name"])($(tc["raw"]))" for tc in get(m, "tool_calls", Any[])], "; ")
+        tool_calls = get(m, "tool_calls", Any[])
+        isempty(tool_calls) && return ""
+        calls = join(["$(tc["name"])($(tc["raw"]))" for tc in tool_calls], "; ")
         return "Assistant ToolCall: " * calls
     elseif kind == "tool_result"
         txt = String(get(m, "content", ""))
